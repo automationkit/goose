@@ -1,80 +1,56 @@
-import React from 'react';
+import React, { Suspense, lazy } from 'react';
 import ReactDOM from 'react-dom/client';
-import { BrowserRouter as Router } from 'react-router-dom';
-import App from './App';
+import { ConfigProvider } from './components/ConfigContext';
+import { ErrorBoundary } from './components/ErrorBoundary';
+import SuspenseLoader from './suspense-loader';
+import { client } from './api/client.gen';
+import { setTelemetryEnabled } from './utils/analytics';
+import { readConfig } from './api';
 
-// Error Boundary Component
-class ErrorBoundary extends React.Component<{ children: React.ReactNode }, { hasError: boolean }> {
-  constructor(props: { children: React.ReactNode }) {
-    super(props);
-    this.state = { hasError: false };
-  }
+const App = lazy(() => import('./App'));
 
-  static getDerivedStateFromError(_: Error) {
-    return { hasError: true };
-  }
+const TELEMETRY_CONFIG_KEY = 'GOOSE_TELEMETRY_ENABLED';
 
-  componentDidCatch(error: Error, errorInfo: React.ErrorInfo) {
-    // Send error to main process
-    window.electron.logInfo(`[ERROR] ${error.toString()}\n${errorInfo.componentStack}`);
-  }
+(async () => {
+  // Check if we're in the launcher view (doesn't need goosed connection)
+  const isLauncher = window.location.hash === '#/launcher';
 
-  render() {
-    if (this.state.hasError) {
-      return <h1>Something went wrong.</h1>;
+  if (!isLauncher) {
+    console.log('window created, getting goosed connection info');
+    const gooseApiHost = await window.electron.getGoosedHostPort();
+    if (gooseApiHost === null) {
+      window.alert('failed to start goose backend process');
+      return;
     }
+    console.log('connecting at', gooseApiHost);
+    client.setConfig({
+      baseUrl: gooseApiHost,
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Secret-Key': await window.electron.getSecretKey(),
+      },
+    });
 
-    return this.props.children;
+    try {
+      const telemetryResponse = await readConfig({
+        body: { key: TELEMETRY_CONFIG_KEY, is_secret: false },
+      });
+      const isTelemetryEnabled = telemetryResponse.data !== false;
+      setTelemetryEnabled(isTelemetryEnabled);
+    } catch (error) {
+      console.warn('[Analytics] Failed to initialize analytics:', error);
+    }
   }
-}
 
-// Set up console interceptors
-const originalConsole = {
-  log: console.log,
-  error: console.error,
-  warn: console.warn,
-  info: console.info,
-};
-
-// Intercept console methods
-console.log = (...args) => {
-  window.electron.logInfo(`[LOG] ${args.join(' ')}`);
-  originalConsole.log(...args);
-};
-
-console.error = (...args) => {
-  window.electron.logInfo(`[ERROR] ${args.join(' ')}`);
-  originalConsole.error(...args);
-};
-
-console.warn = (...args) => {
-  window.electron.logInfo(`[WARN] ${args.join(' ')}`);
-  originalConsole.warn(...args);
-};
-
-console.info = (...args) => {
-  window.electron.logInfo(`[INFO] ${args.join(' ')}`);
-  originalConsole.info(...args);
-};
-
-// Capture unhandled promise rejections
-window.addEventListener('unhandledrejection', (event) => {
-  window.electron.logInfo(`[UNHANDLED REJECTION] ${event.reason}`);
-});
-
-// Capture global errors
-window.addEventListener('error', (event) => {
-  window.electron.logInfo(
-    `[GLOBAL ERROR] ${event.message} at ${event.filename}:${event.lineno}:${event.colno}`
+  ReactDOM.createRoot(document.getElementById('root')!).render(
+    <React.StrictMode>
+      <Suspense fallback={SuspenseLoader()}>
+        <ConfigProvider>
+          <ErrorBoundary>
+            <App />
+          </ErrorBoundary>
+        </ConfigProvider>
+      </Suspense>
+    </React.StrictMode>
   );
-});
-
-ReactDOM.createRoot(document.getElementById('root')!).render(
-  <React.StrictMode>
-    <ErrorBoundary>
-      <Router>
-        <App />
-      </Router>
-    </ErrorBoundary>
-  </React.StrictMode>
-);
+})();

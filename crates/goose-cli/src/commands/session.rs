@@ -1,178 +1,378 @@
-use rand::{distributions::Alphanumeric, Rng};
-use std::process;
+use crate::session::message_to_markdown;
+use anyhow::{Context, Result};
 
-use crate::prompt::rustyline::RustylinePrompt;
-use crate::session::{ensure_session_dir, get_most_recent_session, Session};
-use console::style;
-use goose::agents::extension::{Envs, ExtensionError};
-use goose::agents::AgentFactory;
-use goose::config::{Config, ExtensionConfig, ExtensionManager};
-use goose::providers::create;
-use std::path::Path;
+use cliclack::{confirm, multiselect, select};
+use goose::session::{generate_diagnostics, Session, SessionManager};
+use goose::utils::safe_truncate;
+use regex::Regex;
+use std::fs;
+use std::io::Write;
+use std::path::PathBuf;
 
-use mcp_client::transport::Error as McpClientError;
+const TRUNCATED_DESC_LENGTH: usize = 60;
 
-pub async fn build_session(
-    name: Option<String>,
-    resume: bool,
-    extension: Option<String>,
-    builtin: Option<String>,
-) -> Session<'static> {
-    // Load config and get provider/model
-    let config = Config::global();
-
-    let provider_name: String = config
-        .get("GOOSE_PROVIDER")
-        .expect("No provider configured. Run 'goose configure' first");
-    let session_dir = ensure_session_dir().expect("Failed to create session directory");
-
-    let model: String = config
-        .get("GOOSE_MODEL")
-        .expect("No model configured. Run 'goose configure' first");
-    let model_config = goose::model::ModelConfig::new(model.clone());
-    let provider = create(&provider_name, model_config).expect("Failed to create provider");
-
-    // Create the agent
-    let agent_version: Option<String> = config.get("GOOSE_AGENT").ok();
-    let mut agent = match agent_version {
-        Some(version) => AgentFactory::create(&version, provider),
-        None => AgentFactory::create(AgentFactory::default_version(), provider),
+async fn remove_sessions(session_manager: &SessionManager, sessions: Vec<Session>) -> Result<()> {
+    println!("The following sessions will be removed:");
+    for session in &sessions {
+        println!("- {} {}", session.id, session.name);
     }
-    .expect("Failed to create agent");
 
-    // Setup extensions for the agent
-    for extension in ExtensionManager::get_all().expect("should load extensions") {
-        if extension.enabled {
-            let config = extension.config.clone();
-            agent
-                .add_extension(config.clone())
-                .await
-                .unwrap_or_else(|e| {
-                    let err = match e {
-                        ExtensionError::Transport(McpClientError::StdioProcessError(inner)) => {
-                            inner
-                        }
-                        _ => e.to_string(),
-                    };
-                    println!("Failed to start extension: {}, {:?}", config.name(), err);
-                    println!(
-                        "Please check extension configuration for {}.",
-                        config.name()
-                    );
-                    process::exit(1);
-                });
+    let should_delete = confirm("Are you sure you want to delete these sessions?")
+        .initial_value(false)
+        .interact()?;
+
+    if should_delete {
+        for session in sessions {
+            session_manager.delete_session(&session.id).await?;
+            println!("Session `{}` removed.", session.id);
         }
+    } else {
+        println!("Skipping deletion of the sessions.");
     }
 
-    // Add extension if provided
-    if let Some(extension_str) = extension {
-        let mut parts: Vec<&str> = extension_str.split_whitespace().collect();
-        let mut envs = std::collections::HashMap::new();
-
-        // Parse environment variables (format: KEY=value)
-        while let Some(part) = parts.first() {
-            if !part.contains('=') {
-                break;
-            }
-            let env_part = parts.remove(0);
-            let (key, value) = env_part.split_once('=').unwrap();
-            envs.insert(key.to_string(), value.to_string());
-        }
-
-        if parts.is_empty() {
-            eprintln!("No command provided in extension string");
-            process::exit(1);
-        }
-
-        let cmd = parts.remove(0).to_string();
-        //this is an ephemeral extension so name does not matter
-        let name = rand::thread_rng()
-            .sample_iter(&Alphanumeric)
-            .take(8)
-            .map(char::from)
-            .collect();
-        let config = ExtensionConfig::Stdio {
-            name,
-            cmd,
-            args: parts.iter().map(|s| s.to_string()).collect(),
-            envs: Envs::new(envs),
-        };
-
-        agent.add_extension(config).await.unwrap_or_else(|e| {
-            eprintln!("Failed to start extension: {}", e);
-            process::exit(1);
-        });
-    }
-
-    // Add builtin extension if provided
-    if let Some(name) = builtin {
-        let config = ExtensionConfig::Builtin { name };
-        agent.add_extension(config).await.unwrap_or_else(|e| {
-            eprintln!("Failed to start builtin extension: {}", e);
-            process::exit(1);
-        });
-    }
-
-    // If resuming, try to find the session
-    if resume {
-        if let Some(ref session_name) = name {
-            // Try to resume specific session
-            let session_file = session_dir.join(format!("{}.jsonl", session_name));
-            if session_file.exists() {
-                let prompt = Box::new(RustylinePrompt::new());
-                return Session::new(agent, prompt, session_file);
-            } else {
-                eprintln!("Session '{}' not found, starting new session", session_name);
-            }
-        } else {
-            // Try to resume most recent session
-            if let Ok(session_file) = get_most_recent_session() {
-                let prompt = Box::new(RustylinePrompt::new());
-                return Session::new(agent, prompt, session_file);
-            } else {
-                eprintln!("No previous sessions found, starting new session");
-            }
-        }
-    }
-
-    // Generate session name if not provided
-    let name = name.unwrap_or_else(|| {
-        rand::thread_rng()
-            .sample_iter(&Alphanumeric)
-            .take(8)
-            .map(char::from)
-            .collect()
-    });
-
-    let session_file = session_dir.join(format!("{}.jsonl", name));
-    if session_file.exists() {
-        eprintln!("Session '{}' already exists", name);
-        process::exit(1);
-    }
-
-    let prompt = Box::new(RustylinePrompt::new());
-
-    display_session_info(resume, &provider_name, &model, &session_file);
-    Session::new(agent, prompt, session_file)
+    Ok(())
 }
 
-fn display_session_info(resume: bool, provider: &str, model: &str, session_file: &Path) {
-    let start_session_msg = if resume {
-        "resuming session |"
-    } else {
-        "starting session |"
+fn prompt_interactive_session_removal(sessions: &[Session]) -> Result<Vec<Session>> {
+    if sessions.is_empty() {
+        println!("No sessions to delete.");
+        return Ok(vec![]);
+    }
+
+    let mut selector = multiselect(
+        "Select sessions to delete (use spacebar, Enter to confirm, Ctrl+C to cancel):",
+    );
+
+    let display_map: std::collections::HashMap<String, Session> = sessions
+        .iter()
+        .map(|s| {
+            let desc = if s.name.is_empty() {
+                "(no name)"
+            } else {
+                &s.name
+            };
+            let truncated_desc = safe_truncate(desc, TRUNCATED_DESC_LENGTH);
+            let display_text = format!("{} - {} ({})", s.updated_at, truncated_desc, s.id);
+            (display_text, s.clone())
+        })
+        .collect();
+
+    for display_text in display_map.keys() {
+        selector = selector.item(display_text.clone(), display_text.clone(), "");
+    }
+
+    let selected_display_texts: Vec<String> = selector.interact()?;
+
+    let selected_sessions: Vec<Session> = selected_display_texts
+        .into_iter()
+        .filter_map(|text| display_map.get(&text).cloned())
+        .collect();
+
+    Ok(selected_sessions)
+}
+
+pub async fn handle_session_remove(
+    session_id: Option<String>,
+    name: Option<String>,
+    regex_string: Option<String>,
+) -> Result<()> {
+    let session_manager = SessionManager::instance();
+    let all_sessions = match session_manager.list_sessions().await {
+        Ok(sessions) => sessions,
+        Err(e) => {
+            tracing::error!("Failed to retrieve sessions: {:?}", e);
+            return Err(anyhow::anyhow!("Failed to retrieve sessions"));
+        }
     };
+
+    let matched_sessions: Vec<Session>;
+
+    if let Some(id_val) = session_id {
+        if let Some(session) = all_sessions.iter().find(|s| s.id == id_val) {
+            matched_sessions = vec![session.clone()];
+        } else {
+            return Err(anyhow::anyhow!("Session ID '{}' not found.", id_val));
+        }
+    } else if let Some(name_val) = name {
+        if let Some(session) = all_sessions.iter().find(|s| s.name == name_val) {
+            matched_sessions = vec![session.clone()];
+        } else {
+            return Err(anyhow::anyhow!(
+                "Session with name '{}' not found.",
+                name_val
+            ));
+        }
+    } else if let Some(regex_val) = regex_string {
+        let session_regex = Regex::new(&regex_val)
+            .with_context(|| format!("Invalid regex pattern '{}'", regex_val))?;
+
+        matched_sessions = all_sessions
+            .into_iter()
+            .filter(|session| session_regex.is_match(&session.id))
+            .collect();
+
+        if matched_sessions.is_empty() {
+            println!("Regex string '{}' does not match any sessions", regex_val);
+            return Ok(());
+        }
+    } else {
+        if all_sessions.is_empty() {
+            return Err(anyhow::anyhow!("No sessions found."));
+        }
+        matched_sessions = prompt_interactive_session_removal(&all_sessions)?;
+    }
+
+    if matched_sessions.is_empty() {
+        return Ok(());
+    }
+
+    remove_sessions(&session_manager, matched_sessions).await
+}
+
+pub async fn handle_session_list(
+    format: String,
+    ascending: bool,
+    working_dir: Option<PathBuf>,
+    limit: Option<usize>,
+) -> Result<()> {
+    let session_manager = SessionManager::instance();
+    let mut sessions = session_manager.list_sessions().await?;
+
+    if let Some(ref pat) = working_dir {
+        let pat_lower = pat.to_string_lossy().to_lowercase();
+        sessions.retain(|s| {
+            s.working_dir
+                .to_string_lossy()
+                .to_lowercase()
+                .contains(&pat_lower)
+        });
+    }
+
+    if ascending {
+        sessions.sort_by(|a, b| a.updated_at.cmp(&b.updated_at));
+    } else {
+        sessions.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+    }
+
+    if let Some(n) = limit {
+        sessions.truncate(n);
+    }
+
+    match format.as_str() {
+        "json" => {
+            println!("{}", serde_json::to_string(&sessions)?);
+        }
+        _ => {
+            if sessions.is_empty() {
+                println!("No sessions found");
+                return Ok(());
+            }
+
+            println!("Available sessions:");
+            for session in sessions {
+                let output = format!("{} - {} - {}", session.id, session.name, session.updated_at);
+                println!("{}", output);
+            }
+        }
+    }
+    Ok(())
+}
+
+pub async fn handle_session_export(
+    session_id: String,
+    output_path: Option<PathBuf>,
+    format: String,
+) -> Result<()> {
+    let session_manager = SessionManager::instance();
+    let session = match session_manager.get_session(&session_id, true).await {
+        Ok(session) => session,
+        Err(e) => {
+            return Err(anyhow::anyhow!(
+                "Session '{}' not found or failed to read: {}",
+                session_id,
+                e
+            ));
+        }
+    };
+
+    let output = match format.as_str() {
+        "json" => serde_json::to_string_pretty(&session)?,
+        "yaml" => serde_yaml::to_string(&session)?,
+        "markdown" => {
+            let conversation = session
+                .conversation
+                .ok_or_else(|| anyhow::anyhow!("Session has no messages"))?;
+            export_session_to_markdown(conversation.messages().to_vec(), &session.name)
+        }
+        _ => return Err(anyhow::anyhow!("Unsupported format: {}", format)),
+    };
+
+    if let Some(output_path) = output_path {
+        fs::write(&output_path, output).with_context(|| {
+            format!("Failed to write to output file: {}", output_path.display())
+        })?;
+        println!("Session exported to {}", output_path.display());
+    } else {
+        println!("{}", output);
+    }
+
+    Ok(())
+}
+
+pub async fn handle_diagnostics(session_id: &str, output_path: Option<PathBuf>) -> Result<()> {
     println!(
-        "{} {} {} {} {}",
-        style(start_session_msg).dim(),
-        style("provider:").dim(),
-        style(provider).cyan().dim(),
-        style("model:").dim(),
-        style(model).cyan().dim(),
+        "Generating diagnostics bundle for session '{}'...",
+        session_id
     );
-    println!(
-        "    {} {}",
-        style("logging to").dim(),
-        style(session_file.display()).dim().cyan(),
-    );
+
+    let session_manager = SessionManager::instance();
+    let diagnostics_data = generate_diagnostics(&session_manager, session_id)
+        .await
+        .with_context(|| {
+            format!(
+                "Failed to write to generate diagnostics bundle for session '{}'",
+                session_id
+            )
+        })?;
+
+    let output_file = if let Some(path) = output_path {
+        path.clone()
+    } else {
+        PathBuf::from(format!("diagnostics_{}.zip", session_id))
+    };
+
+    let mut file = fs::File::create(&output_file).context(format!(
+        "Failed to create output file: {}",
+        output_file.display()
+    ))?;
+
+    file.write_all(&diagnostics_data)
+        .context("Failed to write diagnostics data")?;
+
+    println!("Diagnostics bundle saved to: {}", output_file.display());
+
+    Ok(())
+}
+
+fn export_session_to_markdown(
+    messages: Vec<goose::conversation::message::Message>,
+    session_name: &String,
+) -> String {
+    let mut markdown_output = String::new();
+
+    markdown_output.push_str(&format!("# Session Export: {}\n\n", session_name));
+
+    if messages.is_empty() {
+        markdown_output.push_str("*(This session has no messages)*\n");
+        return markdown_output;
+    }
+
+    markdown_output.push_str(&format!("*Total messages: {}*\n\n---\n\n", messages.len()));
+
+    // Track if the last message had tool requests to properly handle tool responses
+    let mut skip_next_if_tool_response = false;
+
+    for message in &messages {
+        // Check if this is a User message containing only ToolResponses
+        let is_only_tool_response = message.role == rmcp::model::Role::User
+            && message.content.iter().all(|content| {
+                matches!(
+                    content,
+                    goose::conversation::message::MessageContent::ToolResponse(_)
+                )
+            });
+
+        // If the previous message had tool requests and this one is just tool responses,
+        // don't create a new User section - we'll attach the responses to the tool calls
+        if skip_next_if_tool_response && is_only_tool_response {
+            // Export the tool responses without a User heading
+            markdown_output.push_str(&message_to_markdown(message, false));
+            markdown_output.push_str("\n\n---\n\n");
+            skip_next_if_tool_response = false;
+            continue;
+        }
+
+        // Reset the skip flag - we'll update it below if needed
+        skip_next_if_tool_response = false;
+
+        // Output the role prefix except for tool response-only messages
+        if !is_only_tool_response {
+            let role_prefix = match message.role {
+                rmcp::model::Role::User => "### User:\n",
+                rmcp::model::Role::Assistant => "### Assistant:\n",
+            };
+            markdown_output.push_str(role_prefix);
+        }
+
+        // Add the message content
+        markdown_output.push_str(&message_to_markdown(message, false));
+        markdown_output.push_str("\n\n---\n\n");
+
+        // Check if this message has any tool requests, to handle the next message differently
+        if message.content.iter().any(|content| {
+            matches!(
+                content,
+                goose::conversation::message::MessageContent::ToolRequest(_)
+            )
+        }) {
+            skip_next_if_tool_response = true;
+        }
+    }
+
+    markdown_output
+}
+
+/// Prompt the user to interactively select a session
+///
+/// Shows a list of available sessions and lets the user select one
+pub async fn prompt_interactive_session_selection(
+    session_manager: &SessionManager,
+) -> Result<String> {
+    let sessions = session_manager.list_sessions().await?;
+
+    if sessions.is_empty() {
+        return Err(anyhow::anyhow!("No sessions found"));
+    }
+
+    // Build the selection prompt
+    let mut selector = select("Select a session to export:");
+
+    // Map to display text
+    let display_map: std::collections::HashMap<String, Session> = sessions
+        .iter()
+        .map(|s| {
+            let desc = if s.name.is_empty() {
+                "(no name)"
+            } else {
+                &s.name
+            };
+            let truncated_desc = safe_truncate(desc, TRUNCATED_DESC_LENGTH);
+
+            let display_text = format!("{} - {} ({})", s.updated_at, truncated_desc, s.id);
+            (display_text, s.clone())
+        })
+        .collect();
+
+    // Add each session as an option
+    for display_text in display_map.keys() {
+        selector = selector.item(display_text.clone(), display_text.clone(), "");
+    }
+
+    // Add a cancel option
+    let cancel_value = String::from("cancel");
+    selector = selector.item(cancel_value, "Cancel", "Cancel export");
+
+    // Get user selection
+    let selected_display_text: String = selector.interact()?;
+
+    if selected_display_text == "cancel" {
+        return Err(anyhow::anyhow!("Export canceled"));
+    }
+
+    // Retrieve the selected session
+    if let Some(session) = display_map.get(&selected_display_text) {
+        Ok(session.id.clone())
+    } else {
+        Err(anyhow::anyhow!("Invalid selection"))
+    }
 }

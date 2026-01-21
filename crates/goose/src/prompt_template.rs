@@ -1,139 +1,234 @@
+use crate::config::paths::Paths;
 use include_dir::{include_dir, Dir};
+use minijinja::{Environment, Error as MiniJinjaError, Value as MJValue};
 use serde::Serialize;
 use std::path::PathBuf;
-use tera::{Context, Error as TeraError, Tera};
 
-// The prompts directory needs to be embedded in the binary (so it works when distributed)
-static PROMPTS_DIR: Dir = include_dir!("$CARGO_MANIFEST_DIR/src/prompts");
+static CORE_PROMPTS_DIR: Dir = include_dir!("$CARGO_MANIFEST_DIR/src/prompts");
 
-pub fn load_prompt<T: Serialize>(template: &str, context_data: &T) -> Result<String, TeraError> {
-    let mut tera = Tera::default();
-    tera.add_raw_template("inline_template", template)?;
-    let context = Context::from_serialize(context_data)?;
-    let rendered = tera.render("inline_template", &context)?;
+static TEMPLATE_REGISTRY: &[(&str, &str)] = &[
+    (
+        "system.md",
+        "Main system prompt that defines goose's personality and behavior",
+    ),
+    (
+        "compaction.md",
+        "Prompt for summarizing conversation history when context limits are reached",
+    ),
+    (
+        "subagent_system.md",
+        "System prompt for subagents spawned to handle specific tasks",
+    ),
+    (
+        "recipe.md",
+        "Prompt for generating recipe files from conversations",
+    ),
+    (
+        "permission_judge.md",
+        "Prompt for analyzing tool operations for read-only detection",
+    ),
+    (
+        "desktop_prompt.md",
+        "Additional context provided when using the desktop application",
+    ),
+    (
+        "desktop_recipe_instruction.md",
+        "Prompt template for recipe instructions in desktop mode",
+    ),
+    (
+        "plan.md",
+        "Prompt used when goose creates step-by-step plans. CLI only",
+    ),
+];
+
+/// Information about a template including its content and customization status
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, utoipa::ToSchema)]
+pub struct Template {
+    pub name: String,
+    pub description: String,
+    pub default_content: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub user_content: Option<String>,
+    pub is_customized: bool,
+}
+
+fn user_prompts_dir() -> PathBuf {
+    Paths::config_dir().join("prompts")
+}
+
+fn is_registered(name: &str) -> bool {
+    TEMPLATE_REGISTRY.iter().any(|(n, _)| *n == name)
+}
+
+pub fn render_string<T: Serialize>(
+    template_str: &str,
+    context: &T,
+) -> Result<String, MiniJinjaError> {
+    let mut env = Environment::new();
+    env.set_trim_blocks(true);
+    env.set_lstrip_blocks(true);
+    env.add_template("template", template_str)?;
+    let tmpl = env.get_template("template")?;
+    let ctx = MJValue::from_serialize(context);
+    let rendered = tmpl.render(ctx)?;
     Ok(rendered.trim().to_string())
 }
 
-pub fn load_prompt_file<T: Serialize>(
-    template_file: impl Into<PathBuf>,
-    context_data: &T,
-) -> Result<String, TeraError> {
-    let template_path = template_file.into();
-
-    // Get the file content from the embedded directory
-    let template_content = if let Some(file) = PROMPTS_DIR.get_file(template_path.to_str().unwrap())
-    {
-        String::from_utf8_lossy(file.contents()).into_owned()
-    } else {
-        return Err(TeraError::chain(
-            "Failed to find template file",
-            std::io::Error::new(
-                std::io::ErrorKind::NotFound,
-                "Template file not found in embedded directory",
-            ),
+pub fn render_template<T: Serialize>(name: &str, context: &T) -> Result<String, MiniJinjaError> {
+    if !is_registered(name) {
+        return Err(MiniJinjaError::new(
+            minijinja::ErrorKind::TemplateNotFound,
+            format!("Template '{}' is not registered", name),
         ));
+    }
+
+    let user_path = user_prompts_dir().join(name);
+    let template_str = if user_path.exists() {
+        std::fs::read_to_string(&user_path).map_err(|e| {
+            MiniJinjaError::new(
+                minijinja::ErrorKind::InvalidOperation,
+                format!("Failed to read user template: {}", e),
+            )
+        })?
+    } else {
+        let file = CORE_PROMPTS_DIR.get_file(name).ok_or_else(|| {
+            MiniJinjaError::new(
+                minijinja::ErrorKind::TemplateNotFound,
+                format!("Built-in template '{}' not found", name),
+            )
+        })?;
+        String::from_utf8_lossy(file.contents()).to_string()
     };
 
-    load_prompt(&template_content, context_data)
+    render_string(&template_str, context)
+}
+
+pub fn get_template(name: &str) -> Option<Template> {
+    let (_, description) = TEMPLATE_REGISTRY.iter().find(|(n, _)| *n == name)?;
+
+    let default_content = CORE_PROMPTS_DIR
+        .get_file(name)
+        .map(|file| String::from_utf8_lossy(file.contents()).to_string())?;
+
+    let user_path = user_prompts_dir().join(name);
+    let user_content = if user_path.exists() {
+        std::fs::read_to_string(&user_path).ok()
+    } else {
+        None
+    };
+
+    let is_customized = user_content.is_some();
+
+    Some(Template {
+        name: name.to_string(),
+        description: description.to_string(),
+        default_content,
+        user_content,
+        is_customized,
+    })
+}
+
+pub fn save_template(name: &str, content: &str) -> std::io::Result<()> {
+    if !is_registered(name) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            format!("Template '{}' is not registered", name),
+        ));
+    }
+
+    let prompts_dir = user_prompts_dir();
+    std::fs::create_dir_all(&prompts_dir)?;
+    let path = prompts_dir.join(name);
+    std::fs::write(path, content)
+}
+
+/// Reset a template to its default by removing the user customization.
+pub fn reset_template(name: &str) -> std::io::Result<()> {
+    if !is_registered(name) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            format!("Template '{}' is not registered", name),
+        ));
+    }
+
+    let path = user_prompts_dir().join(name);
+    if path.exists() {
+        std::fs::remove_file(path)
+    } else {
+        Ok(())
+    }
+}
+
+pub fn list_templates() -> Vec<Template> {
+    TEMPLATE_REGISTRY
+        .iter()
+        .filter_map(|(name, description)| {
+            let default_content = CORE_PROMPTS_DIR
+                .get_file(name)
+                .map(|file| String::from_utf8_lossy(file.contents()).to_string())?;
+
+            let user_path = user_prompts_dir().join(name);
+            let user_content = if user_path.exists() {
+                std::fs::read_to_string(&user_path).ok()
+            } else {
+                None
+            };
+
+            let is_customized = user_content.is_some();
+
+            Some(Template {
+                name: name.to_string(),
+                description: description.to_string(),
+                default_content,
+                user_content,
+                is_customized,
+            })
+        })
+        .collect()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use mcp_core::tool::Tool;
-    use serde_json::json;
     use std::collections::HashMap;
 
     #[test]
-    fn test_load_prompt() {
-        let template = "Hello, {{ name }}! You are {{ age }} years old.";
-        let mut context = HashMap::new();
-        context.insert("name".to_string(), "Alice".to_string());
-        context.insert("age".to_string(), 30.to_string());
+    fn test_get_template() {
+        let template = get_template("system.md");
+        assert!(template.is_some(), "system.md should be registered");
 
-        let result = load_prompt(template, &context).unwrap();
-        assert_eq!(result, "Hello, Alice! You are 30 years old.");
+        let template = template.unwrap();
+        assert_eq!(template.name, "system.md");
+        assert!(!template.description.is_empty());
+        assert!(!template.default_content.is_empty());
+        assert!(!template.is_customized);
     }
 
     #[test]
-    fn test_load_prompt_missing_variable() {
-        let template = "Hello, {{ name }}! You are {{ age }} years old.";
-        let mut context = HashMap::new();
-        context.insert("name".to_string(), "Alice".to_string());
-        // 'age' is missing from context
-        let result = load_prompt(template, &context);
-        assert!(result.is_err());
+    fn test_render_template() {
+        let context: HashMap<String, String> = HashMap::new();
+        let result = render_template("system.md", &context);
+        assert!(result.is_ok(), "Should be able to render system.md");
+        assert!(!result.unwrap().is_empty());
     }
 
     #[test]
-    fn test_load_prompt_file() {
-        // since we are embedding the prompts directory, the file path needs to be relative to the prompts directory
-        let file_path = PathBuf::from("mock.md");
-        let mut context = HashMap::new();
-        context.insert("name".to_string(), "Alice".to_string());
-        context.insert("age".to_string(), 30.to_string());
-        let result = load_prompt_file(file_path, &context).unwrap();
-        assert_eq!(
-            result,
-            "This prompt is only used for testing.\n\nHello, Alice! You are 30 years old."
-        );
-    }
+    fn test_list_templates() {
+        let templates = list_templates();
+        assert_eq!(templates.len(), TEMPLATE_REGISTRY.len());
 
-    #[test]
-    fn test_load_prompt_file_missing_file() {
-        let file_path = PathBuf::from("non_existent_template.txt");
-        let context: HashMap<String, String> = HashMap::new(); // Add type annotation here
+        let has_system = templates.iter().any(|t| t.name == "system.md");
+        assert!(has_system, "system.md should be in the template list");
 
-        let result = load_prompt_file(file_path, &context);
-        assert!(result.is_err());
-    }
-
-    #[test]
-    fn test_load_prompt_with_tools() {
-        let template = "### Tool Descriptions\n{% for tool in tools %}\n{{tool.name}}: {{tool.description}}{% endfor %}";
-
-        let tools = vec![
-            Tool::new(
-                "calculator",
-                "Performs basic math operations",
-                json!({
-                    "type": "object",
-                    "properties": {
-                        "operation": {"type": "string"},
-                        "numbers": {"type": "array"}
-                    }
-                }),
-            ),
-            Tool::new(
-                "weather",
-                "Gets weather information",
-                json!({
-                    "type": "object",
-                    "properties": {
-                        "location": {"type": "string"}
-                    }
-                }),
-            ),
-        ];
-
-        let mut context = HashMap::new();
-        context.insert("tools".to_string(), tools);
-
-        let result = load_prompt(template, &context).unwrap();
-        let expected = "### Tool Descriptions\n\ncalculator: Performs basic math operations\nweather: Gets weather information";
-        assert_eq!(result, expected);
-    }
-
-    #[test]
-    fn test_load_prompt_with_empty_tools() {
-        let template = "### Tool Descriptions\n{% for tool in tools %}\n{{tool.name}}: {{tool.description}}{% endfor %}";
-
-        let tools: Vec<Tool> = vec![];
-        let mut context = HashMap::new();
-        context.insert("tools".to_string(), tools);
-
-        let result = load_prompt(template, &context).unwrap();
-        let expected = "### Tool Descriptions";
-        assert_eq!(result, expected);
+        for template in templates {
+            assert!(
+                !template.description.is_empty(),
+                "Each template should have a description"
+            );
+            assert!(
+                !template.default_content.is_empty(),
+                "Each template should have content"
+            );
+        }
     }
 }

@@ -1,86 +1,75 @@
-import { getApiUrl, getSecretKey } from '../config';
-import { loadAndAddStoredExtensions } from '../extensions';
-import { GOOSE_PROVIDER } from '../env_vars';
-import { Model } from '../components/settings/models/ModelContext';
+import {
+  initializeBundledExtensions,
+  syncBundledExtensions,
+} from '../components/settings/extensions';
+import type { ExtensionConfig, FixedExtensionEntry } from '../components/ConfigContext';
+import { Recipe, updateAgentProvider, updateFromSession } from '../api';
 
-export function getStoredProvider(config: any): string | null {
-  console.log('config goose provider', config.GOOSE_PROVIDER);
-  console.log('local storage goose provider', localStorage.getItem(GOOSE_PROVIDER));
-  return config.GOOSE_PROVIDER || localStorage.getItem(GOOSE_PROVIDER);
-}
+// Helper function to substitute parameters in text
+export const substituteParameters = (text: string, params: Record<string, string>): string => {
+  let substitutedText = text;
 
-export function getStoredModel(): string | null {
-  const storedModel = localStorage.getItem('GOOSE_MODEL'); // Adjust key name if necessary
-  console.log('local storage goose model', storedModel);
-
-  if (storedModel) {
-    try {
-      const modelInfo: Model = JSON.parse(storedModel);
-      return modelInfo.name || null; // Return name if it exists, otherwise null
-    } catch (error) {
-      console.error('Error parsing GOOSE_MODEL from local storage:', error);
-      return null; // Return null if parsing fails
-    }
+  for (const key in params) {
+    // Escape special characters in the key (parameter) and match optional whitespace
+    const regex = new RegExp(`{{\\s*${key.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\s*}}`, 'g');
+    substitutedText = substitutedText.replace(regex, params[key]);
   }
 
-  return null; // Return null if storedModel is not found
-}
-
-export interface Provider {
-  id: string; // Lowercase key (e.g., "openai")
-  name: string; // Provider name (e.g., "OpenAI")
-  description: string; // Description of the provider
-  models: string[]; // List of supported models
-  requiredKeys: string[]; // List of required keys
-}
-
-export async function getProvidersList(): Promise<Provider[]> {
-  const response = await fetch(getApiUrl('/agent/providers'), {
-    method: 'GET',
-  });
-
-  if (!response.ok) {
-    throw new Error(`Failed to fetch providers: ${response.statusText}`);
-  }
-
-  const data = await response.json();
-  console.log('Raw API Response:', data); // Log the raw response
-
-  // Format the response into an array of providers
-  return data.map((item: any) => ({
-    id: item.id, // Root-level ID
-    name: item.details?.name || 'Unknown Provider', // Nested name in details
-    description: item.details?.description || 'No description available.', // Nested description
-    models: item.details?.models || [], // Nested models array
-    requiredKeys: item.details?.required_keys || [], // Nested required keys array
-  }));
-}
-
-const addAgent = async (provider: string, model: string) => {
-  const response = await fetch(getApiUrl('/agent'), {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      'X-Secret-Key': getSecretKey(),
-    },
-    body: JSON.stringify({ provider: provider, model: model }),
-  });
-
-  if (!response.ok) {
-    throw new Error(`Failed to add agent: ${response.statusText}`);
-  }
-
-  return response;
+  return substitutedText;
 };
 
-export const initializeSystem = async (provider: string, model: string) => {
+export const initializeSystem = async (
+  sessionId: string,
+  provider: string,
+  model: string,
+  options?: {
+    getExtensions?: (b: boolean) => Promise<FixedExtensionEntry[]>;
+    addExtension?: (name: string, config: ExtensionConfig, enabled: boolean) => Promise<void>;
+    recipeParameters?: Record<string, string> | null;
+    recipe?: Recipe;
+  }
+) => {
   try {
-    console.log('initializing agent with provider', provider, 'model', model);
-    await addAgent(provider.toLowerCase().replace(/ /g, '_'), model);
-
-    loadAndAddStoredExtensions().catch((error) => {
-      console.error('Failed to load and add stored extension configs:', error);
+    console.log(
+      'initializing agent with provider',
+      provider,
+      'model',
+      model,
+      'sessionId',
+      sessionId
+    );
+    await updateAgentProvider({
+      body: {
+        session_id: sessionId,
+        provider,
+        model,
+      },
+      throwOnError: true,
     });
+
+    if (!sessionId) {
+      console.log('This will not end well');
+    }
+    await updateFromSession({
+      body: {
+        session_id: sessionId,
+      },
+      throwOnError: true,
+    });
+
+    if (!options?.getExtensions || !options?.addExtension) {
+      console.warn('Extension helpers not provided in alpha mode');
+      return;
+    }
+
+    // Initialize or sync built-in extensions into config.yaml
+    let refreshedExtensions = await options.getExtensions(false);
+
+    if (refreshedExtensions.length === 0) {
+      await initializeBundledExtensions(options.addExtension);
+    } else {
+      await syncBundledExtensions(refreshedExtensions, options.addExtension);
+    }
   } catch (error) {
     console.error('Failed to initialize agent:', error);
     throw error;

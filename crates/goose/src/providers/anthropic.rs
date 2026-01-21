@@ -1,114 +1,157 @@
 use anyhow::Result;
+use async_stream::try_stream;
 use async_trait::async_trait;
-use reqwest::{Client, StatusCode};
+use futures::TryStreamExt;
+use reqwest::StatusCode;
 use serde_json::Value;
-use std::time::Duration;
+use std::io;
+use tokio::pin;
+use tokio_util::io::StreamReader;
 
-use super::base::{ConfigKey, Provider, ProviderMetadata, ProviderUsage};
+use super::api_client::{ApiClient, ApiResponse, AuthMethod};
+use super::base::{ConfigKey, MessageStream, ModelInfo, Provider, ProviderMetadata, ProviderUsage};
 use super::errors::ProviderError;
-use super::formats::anthropic::{create_request, get_usage, response_to_message};
-use super::utils::{emit_debug_trace, get_model};
-use crate::message::Message;
+use super::formats::anthropic::{
+    create_request, get_usage, response_to_message, response_to_streaming_message,
+};
+use super::utils::{get_model, handle_status_openai_compat, map_http_error_to_provider_error};
+use crate::config::declarative_providers::DeclarativeProviderConfig;
+use crate::conversation::message::Message;
 use crate::model::ModelConfig;
-use mcp_core::tool::Tool;
+use crate::providers::retry::ProviderRetry;
+use crate::providers::utils::RequestLog;
+use rmcp::model::Tool;
 
-pub const ANTHROPIC_DEFAULT_MODEL: &str = "claude-3-5-sonnet-latest";
-pub const ANTHROPIC_KNOWN_MODELS: &[&str] = &[
-    "claude-3-5-sonnet-latest",
-    "claude-3-5-haiku-latest",
-    "claude-3-opus-latest",
+pub const ANTHROPIC_DEFAULT_MODEL: &str = "claude-sonnet-4-5";
+const ANTHROPIC_DEFAULT_FAST_MODEL: &str = "claude-haiku-4-5";
+const ANTHROPIC_KNOWN_MODELS: &[&str] = &[
+    // Claude 4.5 models with aliases
+    "claude-sonnet-4-5",
+    "claude-sonnet-4-5-20250929",
+    "claude-haiku-4-5",
+    "claude-haiku-4-5-20251001",
+    "claude-opus-4-5",
+    "claude-opus-4-5-20251101",
+    // Legacy Claude 4.0 models
+    "claude-sonnet-4-0",
+    "claude-sonnet-4-20250514",
+    "claude-opus-4-0",
+    "claude-opus-4-20250514",
 ];
 
-pub const ANTHROPIC_DOC_URL: &str = "https://docs.anthropic.com/en/docs/about-claude/models";
+const ANTHROPIC_DOC_URL: &str = "https://docs.anthropic.com/en/docs/about-claude/models";
+const ANTHROPIC_API_VERSION: &str = "2023-06-01";
 
 #[derive(serde::Serialize)]
 pub struct AnthropicProvider {
     #[serde(skip)]
-    client: Client,
-    host: String,
-    api_key: String,
+    api_client: ApiClient,
     model: ModelConfig,
-}
-
-impl Default for AnthropicProvider {
-    fn default() -> Self {
-        let model = ModelConfig::new(AnthropicProvider::metadata().default_model);
-        AnthropicProvider::from_env(model).expect("Failed to initialize Anthropic provider")
-    }
+    supports_streaming: bool,
+    name: String,
 }
 
 impl AnthropicProvider {
-    pub fn from_env(model: ModelConfig) -> Result<Self> {
+    pub async fn from_env(model: ModelConfig) -> Result<Self> {
+        let model = model.with_fast(ANTHROPIC_DEFAULT_FAST_MODEL.to_string());
+
         let config = crate::config::Config::global();
         let api_key: String = config.get_secret("ANTHROPIC_API_KEY")?;
         let host: String = config
-            .get("ANTHROPIC_HOST")
+            .get_param("ANTHROPIC_HOST")
             .unwrap_or_else(|_| "https://api.anthropic.com".to_string());
 
-        let client = Client::builder()
-            .timeout(Duration::from_secs(600))
-            .build()?;
+        let auth = AuthMethod::ApiKey {
+            header_name: "x-api-key".to_string(),
+            key: api_key,
+        };
+
+        let api_client =
+            ApiClient::new(host, auth)?.with_header("anthropic-version", ANTHROPIC_API_VERSION)?;
 
         Ok(Self {
-            client,
-            host,
-            api_key,
+            api_client,
             model,
+            supports_streaming: true,
+            name: Self::metadata().name,
         })
     }
 
-    async fn post(&self, payload: Value) -> Result<Value, ProviderError> {
-        let base_url = url::Url::parse(&self.host)
-            .map_err(|e| ProviderError::RequestFailed(format!("Invalid base URL: {e}")))?;
-        let url = base_url.join("v1/messages").map_err(|e| {
-            ProviderError::RequestFailed(format!("Failed to construct endpoint URL: {e}"))
-        })?;
+    pub fn from_custom_config(
+        model: ModelConfig,
+        config: DeclarativeProviderConfig,
+    ) -> Result<Self> {
+        let global_config = crate::config::Config::global();
+        let api_key: String = global_config
+            .get_secret(&config.api_key_env)
+            .map_err(|_| anyhow::anyhow!("Missing API key: {}", config.api_key_env))?;
 
-        let response = self
-            .client
-            .post(url)
-            .header("x-api-key", &self.api_key)
-            .header("anthropic-version", "2023-06-01")
-            .json(&payload)
-            .send()
-            .await?;
+        let auth = AuthMethod::ApiKey {
+            header_name: "x-api-key".to_string(),
+            key: api_key,
+        };
 
-        let status = response.status();
-        let payload: Option<Value> = response.json().await.ok();
+        let api_client = ApiClient::new(config.base_url, auth)?
+            .with_header("anthropic-version", ANTHROPIC_API_VERSION)?;
 
-        // https://docs.anthropic.com/en/api/errors
-        match status {
-            StatusCode::OK => payload.ok_or_else( || ProviderError::RequestFailed("Response body is not valid JSON".to_string()) ),
-            StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => {
-                Err(ProviderError::Authentication(format!("Authentication failed. Please ensure your API keys are valid and have the required permissions. \
-                    Status: {}. Response: {:?}", status, payload)))
+        Ok(Self {
+            api_client,
+            model,
+            supports_streaming: config.supports_streaming.unwrap_or(true),
+            name: config.name.clone(),
+        })
+    }
+
+    fn get_conditional_headers(&self) -> Vec<(&str, &str)> {
+        let mut headers = Vec::new();
+
+        let is_thinking_enabled = std::env::var("CLAUDE_THINKING_ENABLED").is_ok();
+        if self.model.model_name.starts_with("claude-3-7-sonnet-") {
+            if is_thinking_enabled {
+                headers.push(("anthropic-beta", "output-128k-2025-02-19"));
             }
-            StatusCode::BAD_REQUEST => {
-                let mut error_msg = "Unknown error".to_string();
-                if let Some(payload) = &payload {
-                    if let Some(error) = payload.get("error") {
-                    tracing::debug!("Bad Request Error: {error:?}");
-                    error_msg = error.get("message").and_then(|m| m.as_str()).unwrap_or("Unknown error").to_string();
-                    if error_msg.to_lowercase().contains("too long") || error_msg.to_lowercase().contains("too many") {
-                        return Err(ProviderError::ContextLengthExceeded(error_msg.to_string()));
-                    }
-                }}
-                tracing::debug!(
-                    "{}", format!("Provider request failed with status: {}. Payload: {:?}", status, payload)
-                );
-                Err(ProviderError::RequestFailed(format!("Request failed with status: {}. Message: {}", status, error_msg)))
-            }
-            StatusCode::TOO_MANY_REQUESTS => {
-                Err(ProviderError::RateLimitExceeded(format!("{:?}", payload)))
-            }
-            StatusCode::INTERNAL_SERVER_ERROR | StatusCode::SERVICE_UNAVAILABLE => {
-                Err(ProviderError::ServerError(format!("{:?}", payload)))
-            }
+            headers.push(("anthropic-beta", "token-efficient-tools-2025-02-19"));
+        }
+
+        headers
+    }
+
+    async fn post(&self, payload: &Value) -> Result<ApiResponse, ProviderError> {
+        let mut request = self.api_client.request("v1/messages");
+
+        for (key, value) in self.get_conditional_headers() {
+            request = request.header(key, value)?;
+        }
+
+        Ok(request.api_post(payload).await?)
+    }
+
+    fn anthropic_api_call_result(response: ApiResponse) -> Result<Value, ProviderError> {
+        match response.status {
+            StatusCode::OK => response.payload.ok_or_else(|| {
+                ProviderError::RequestFailed("Response body is not valid JSON".to_string())
+            }),
             _ => {
-                tracing::debug!(
-                    "{}", format!("Provider request failed with status: {}. Payload: {:?}", status, payload)
-                );
-                Err(ProviderError::RequestFailed(format!("Request failed with status: {}", status)))
+                if response.status == StatusCode::BAD_REQUEST {
+                    if let Some(error_msg) = response
+                        .payload
+                        .as_ref()
+                        .and_then(|p| p.get("error"))
+                        .and_then(|e| e.get("message"))
+                        .and_then(|m| m.as_str())
+                    {
+                        let msg = error_msg.to_string();
+                        if msg.to_lowercase().contains("too long")
+                            || msg.to_lowercase().contains("too many")
+                        {
+                            return Err(ProviderError::ContextLengthExceeded(msg));
+                        }
+                    }
+                }
+                Err(map_http_error_to_provider_error(
+                    response.status,
+                    response.payload,
+                ))
             }
         }
     }
@@ -117,21 +160,23 @@ impl AnthropicProvider {
 #[async_trait]
 impl Provider for AnthropicProvider {
     fn metadata() -> ProviderMetadata {
-        ProviderMetadata::new(
+        let models: Vec<ModelInfo> = ANTHROPIC_KNOWN_MODELS
+            .iter()
+            .map(|&model_name| ModelInfo::new(model_name, 200_000))
+            .collect();
+
+        ProviderMetadata::with_models(
             "anthropic",
             "Anthropic",
             "Claude and other models from Anthropic",
             ANTHROPIC_DEFAULT_MODEL,
-            ANTHROPIC_KNOWN_MODELS
-                .iter()
-                .map(|&s| s.to_string())
-                .collect(),
+            models,
             ANTHROPIC_DOC_URL,
             vec![
                 ConfigKey::new("ANTHROPIC_API_KEY", true, true, None),
                 ConfigKey::new(
                     "ANTHROPIC_HOST",
-                    false,
+                    true,
                     false,
                     Some("https://api.anthropic.com"),
                 ),
@@ -139,31 +184,116 @@ impl Provider for AnthropicProvider {
         )
     }
 
+    fn get_name(&self) -> &str {
+        &self.name
+    }
+
     fn get_model_config(&self) -> ModelConfig {
         self.model.clone()
     }
 
     #[tracing::instrument(
-        skip(self, system, messages, tools),
+        skip(self, model_config, system, messages, tools),
         fields(model_config, input, output, input_tokens, output_tokens, total_tokens)
     )]
-    async fn complete(
+    async fn complete_with_model(
         &self,
+        model_config: &ModelConfig,
         system: &str,
         messages: &[Message],
         tools: &[Tool],
     ) -> Result<(Message, ProviderUsage), ProviderError> {
-        let payload = create_request(&self.model, system, messages, tools)?;
+        let payload = create_request(model_config, system, messages, tools)?;
 
-        // Make request
-        let response = self.post(payload.clone()).await?;
+        let response = self
+            .with_retry(|| async { self.post(&payload).await })
+            .await?;
 
-        // Parse response
-        let message = response_to_message(response.clone())?;
-        let usage = get_usage(&response)?;
+        let json_response = Self::anthropic_api_call_result(response)?;
 
-        let model = get_model(&response);
-        emit_debug_trace(self, &payload, &response, &usage);
-        Ok((message, ProviderUsage::new(model, usage)))
+        let message = response_to_message(&json_response)?;
+        let usage = get_usage(&json_response)?;
+        tracing::debug!("🔍 Anthropic non-streaming parsed usage: input_tokens={:?}, output_tokens={:?}, total_tokens={:?}",
+                usage.input_tokens, usage.output_tokens, usage.total_tokens);
+
+        let response_model = get_model(&json_response);
+        let mut log = RequestLog::start(&self.model, &payload)?;
+        log.write(&json_response, Some(&usage))?;
+        let provider_usage = ProviderUsage::new(response_model, usage);
+        tracing::debug!(
+            "🔍 Anthropic non-streaming returning ProviderUsage: {:?}",
+            provider_usage
+        );
+        Ok((message, provider_usage))
+    }
+
+    async fn fetch_supported_models(&self) -> Result<Option<Vec<String>>, ProviderError> {
+        let response = self.api_client.api_get("v1/models").await?;
+
+        if response.status != StatusCode::OK {
+            return Err(map_http_error_to_provider_error(
+                response.status,
+                response.payload,
+            ));
+        }
+
+        let json = response.payload.unwrap_or_default();
+        let arr = match json.get("data").and_then(|v| v.as_array()) {
+            Some(arr) => arr,
+            None => return Ok(None),
+        };
+
+        let mut models: Vec<String> = arr
+            .iter()
+            .filter_map(|m| m.get("id").and_then(|v| v.as_str()).map(str::to_string))
+            .collect();
+        models.sort();
+        Ok(Some(models))
+    }
+
+    async fn stream(
+        &self,
+        system: &str,
+        messages: &[Message],
+        tools: &[Tool],
+    ) -> Result<MessageStream, ProviderError> {
+        let mut payload = create_request(&self.model, system, messages, tools)?;
+        payload
+            .as_object_mut()
+            .unwrap()
+            .insert("stream".to_string(), Value::Bool(true));
+
+        let mut request = self.api_client.request("v1/messages");
+        let mut log = RequestLog::start(&self.model, &payload)?;
+
+        for (key, value) in self.get_conditional_headers() {
+            request = request.header(key, value)?;
+        }
+
+        let resp = request.response_post(&payload).await.inspect_err(|e| {
+            let _ = log.error(e);
+        })?;
+        let response = handle_status_openai_compat(resp).await.inspect_err(|e| {
+            let _ = log.error(e);
+        })?;
+
+        let stream = response.bytes_stream().map_err(io::Error::other);
+
+        Ok(Box::pin(try_stream! {
+            let stream_reader = StreamReader::new(stream);
+            let framed = tokio_util::codec::FramedRead::new(stream_reader, tokio_util::codec::LinesCodec::new()).map_err(anyhow::Error::from);
+
+            let message_stream = response_to_streaming_message(framed);
+            pin!(message_stream);
+            while let Some(message) = futures::StreamExt::next(&mut message_stream).await {
+                let (message, usage) = message.map_err(|e| ProviderError::RequestFailed(format!("Stream decode error: {}", e)))?;
+                log.write(&message, usage.as_ref().map(|f| f.usage).as_ref())?;
+                yield (message, usage);
+            }
+        }))
+    }
+
+    fn supports_streaming(&self) -> bool {
+        self.supports_streaming
     }
 }

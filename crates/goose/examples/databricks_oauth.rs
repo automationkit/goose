@@ -1,40 +1,42 @@
 use anyhow::Result;
-use dotenv::dotenv;
-use goose::{
-    message::Message,
-    providers::{base::Provider, databricks::DatabricksProvider},
-};
+use dotenvy::dotenv;
+use goose::conversation::message::Message;
+use goose::providers::databricks::DATABRICKS_DEFAULT_MODEL;
+use goose::providers::{base::Usage, create_with_named_model};
+use tokio_stream::StreamExt;
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    // Load environment variables from .env file
     dotenv().ok();
 
     // Clear any token to force OAuth
     std::env::remove_var("DATABRICKS_TOKEN");
 
     // Create the provider
-    let provider = DatabricksProvider::default();
+    let provider = create_with_named_model("databricks", DATABRICKS_DEFAULT_MODEL).await?;
 
     // Create a simple message
     let message = Message::user().with_text("Tell me a short joke about programming.");
 
     // Get a response
-    let (response, usage) = provider
-        .complete("You are a helpful assistant.", &[message], &[])
+    let mut stream = provider
+        .stream("You are a helpful assistant.", &[message], &[])
         .await?;
 
-    // Print the response and usage statistics
     println!("\nResponse from AI:");
     println!("---------------");
-    for content in response.content {
-        dbg!(content);
+    let mut usage = Usage::default();
+    while let Some(Ok((msg, usage_part))) = stream.next().await {
+        dbg!(msg);
+        if let Some(u) = usage_part {
+            usage += u.usage;
+        }
     }
     println!("\nToken Usage:");
     println!("------------");
-    println!("Input tokens: {:?}", usage.usage.input_tokens);
-    println!("Output tokens: {:?}", usage.usage.output_tokens);
-    println!("Total tokens: {:?}", usage.usage.total_tokens);
+    println!("Input tokens: {:?}", usage.input_tokens);
+    println!("Output tokens: {:?}", usage.output_tokens);
+    println!("Total tokens: {:?}", usage.total_tokens);
 
     Ok(())
 }

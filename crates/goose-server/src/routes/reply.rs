@@ -1,55 +1,88 @@
 use crate::state::AppState;
 use axum::{
-    extract::State,
-    http::{self, HeaderMap, StatusCode},
+    extract::{DefaultBodyLimit, State},
+    http::{self, StatusCode},
     response::IntoResponse,
     routing::post,
     Json, Router,
 };
 use bytes::Bytes;
 use futures::{stream::StreamExt, Stream};
-use goose::message::{Message, MessageContent};
-
-use mcp_core::{content::Content, role::Role};
-use serde::Deserialize;
-use serde_json::{json, Value};
+use goose::agents::{AgentEvent, SessionConfig};
+use goose::conversation::message::{Message, MessageContent, TokenState};
+use goose::conversation::Conversation;
+use goose::session::SessionManager;
+use rmcp::model::ServerNotification;
+use serde::{Deserialize, Serialize};
 use std::{
     convert::Infallible,
     pin::Pin,
+    sync::Arc,
     task::{Context, Poll},
     time::Duration,
 };
 use tokio::sync::mpsc;
 use tokio::time::timeout;
 use tokio_stream::wrappers::ReceiverStream;
+use tokio_util::sync::CancellationToken;
 
-// Types matching the incoming JSON structure
-#[derive(Debug, Deserialize)]
-struct ChatRequest {
-    messages: Vec<IncomingMessage>,
+fn track_tool_telemetry(content: &MessageContent, all_messages: &[Message]) {
+    match content {
+        MessageContent::ToolRequest(tool_request) => {
+            if let Ok(tool_call) = &tool_request.tool_call {
+                tracing::info!(monotonic_counter.goose.tool_calls = 1,
+                    tool_name = %tool_call.name,
+                    "Tool call started"
+                );
+            }
+        }
+        MessageContent::ToolResponse(tool_response) => {
+            let tool_name = all_messages
+                .iter()
+                .rev()
+                .find_map(|msg| {
+                    msg.content.iter().find_map(|c| {
+                        if let MessageContent::ToolRequest(req) = c {
+                            if req.id == tool_response.id {
+                                if let Ok(tool_call) = &req.tool_call {
+                                    Some(tool_call.name.clone())
+                                } else {
+                                    None
+                                }
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    })
+                })
+                .unwrap_or_else(|| "unknown".to_string().into());
+
+            let success = tool_response.tool_result.is_ok();
+            let result_status = if success { "success" } else { "error" };
+
+            tracing::info!(
+                counter.goose.tool_completions = 1,
+                tool_name = %tool_name,
+                result = %result_status,
+                "Tool call completed"
+            );
+        }
+        _ => {}
+    }
 }
 
-#[derive(Debug, Deserialize)]
-struct IncomingMessage {
-    role: String,
-    content: String,
+#[derive(Debug, Deserialize, Serialize, utoipa::ToSchema)]
+pub struct ChatRequest {
+    user_message: Message,
     #[serde(default)]
-    #[serde(rename = "toolInvocations")]
-    tool_invocations: Vec<ToolInvocation>,
+    conversation_so_far: Option<Vec<Message>>,
+    session_id: String,
+    recipe_name: Option<String>,
+    recipe_version: Option<String>,
 }
 
-#[derive(Debug, Deserialize)]
-struct ToolInvocation {
-    state: String,
-    #[serde(rename = "toolCallId")]
-    tool_call_id: String,
-    #[serde(rename = "toolName")]
-    tool_name: String,
-    args: Value,
-    result: Option<Vec<Content>>,
-}
-
-// Custom SSE response type that implements the Vercel AI SDK protocol
 pub struct SseResponse {
     rx: ReceiverStream<String>,
 }
@@ -79,271 +112,273 @@ impl IntoResponse for SseResponse {
             .header("Content-Type", "text/event-stream")
             .header("Cache-Control", "no-cache")
             .header("Connection", "keep-alive")
-            .header("x-vercel-ai-data-stream", "v1")
             .body(body)
             .unwrap()
     }
 }
 
-// Convert incoming messages to our internal Message type
-fn convert_messages(incoming: Vec<IncomingMessage>) -> Vec<Message> {
-    let mut messages = Vec::new();
-
-    for msg in incoming {
-        match msg.role.as_str() {
-            "user" => {
-                messages.push(Message::user().with_text(msg.content));
-            }
-            "assistant" => {
-                // First handle any tool invocations - each represents a complete request/response cycle
-                for tool in msg.tool_invocations {
-                    if tool.state == "result" {
-                        // Add the original tool request from assistant
-                        let tool_call = mcp_core::tool::ToolCall {
-                            name: tool.tool_name,
-                            arguments: tool.args,
-                        };
-                        messages.push(
-                            Message::assistant()
-                                .with_tool_request(tool.tool_call_id.clone(), Ok(tool_call)),
-                        );
-
-                        // Add the tool response from user
-                        if let Some(result) = &tool.result {
-                            messages.push(
-                                Message::user()
-                                    .with_tool_response(tool.tool_call_id, Ok(result.clone())),
-                            );
-                        }
-                    }
-                }
-
-                // Then add the assistant's text response after tool interactions
-                if !msg.content.is_empty() {
-                    messages.push(Message::assistant().with_text(msg.content));
-                }
-            }
-            _ => {
-                tracing::warn!("Unknown role: {}", msg.role);
-            }
-        }
-    }
-
-    messages
+#[derive(Debug, Serialize, utoipa::ToSchema)]
+#[serde(tag = "type")]
+pub enum MessageEvent {
+    Message {
+        message: Message,
+        token_state: TokenState,
+    },
+    Error {
+        error: String,
+    },
+    Finish {
+        reason: String,
+        token_state: TokenState,
+    },
+    ModelChange {
+        model: String,
+        mode: String,
+    },
+    Notification {
+        request_id: String,
+        #[schema(value_type = Object)]
+        message: ServerNotification,
+    },
+    UpdateConversation {
+        conversation: Conversation,
+    },
+    Ping,
 }
 
-// Protocol-specific message formatting
-struct ProtocolFormatter;
-
-impl ProtocolFormatter {
-    fn format_text(text: &str) -> String {
-        let encoded_text = serde_json::to_string(text).unwrap_or_else(|_| String::new());
-        format!("0:{}\n", encoded_text)
-    }
-
-    fn format_tool_call(id: &str, name: &str, args: &Value) -> String {
-        // Tool calls start with "9:"
-        let tool_call = json!({
-            "toolCallId": id,
-            "toolName": name,
-            "args": args
-        });
-        format!("9:{}\n", tool_call)
-    }
-
-    fn format_tool_response(id: &str, result: &Vec<Content>) -> String {
-        // Tool responses start with "a:"
-        let response = json!({
-            "toolCallId": id,
-            "result": result,
-        });
-        format!("a:{}\n", response)
-    }
-
-    fn format_error(error: &str) -> String {
-        // Error messages start with "3:" in the new protocol.
-        let encoded_error = serde_json::to_string(error).unwrap_or_else(|_| String::new());
-        format!("3:{}\n", encoded_error)
-    }
-
-    fn format_finish(reason: &str) -> String {
-        // Finish messages start with "d:"
-        let finish = json!({
-            "finishReason": reason,
-            "usage": {
-                "promptTokens": 0,
-                "completionTokens": 0
-            }
-        });
-        format!("d:{}\n", finish)
-    }
+async fn get_token_state(session_manager: &SessionManager, session_id: &str) -> TokenState {
+    session_manager
+        .get_session(session_id, false)
+        .await
+        .map(|session| TokenState {
+            input_tokens: session.input_tokens.unwrap_or(0),
+            output_tokens: session.output_tokens.unwrap_or(0),
+            total_tokens: session.total_tokens.unwrap_or(0),
+            accumulated_input_tokens: session.accumulated_input_tokens.unwrap_or(0),
+            accumulated_output_tokens: session.accumulated_output_tokens.unwrap_or(0),
+            accumulated_total_tokens: session.accumulated_total_tokens.unwrap_or(0),
+        })
+        .inspect_err(|e| {
+            tracing::warn!(
+                "Failed to fetch session token state for {}: {}",
+                session_id,
+                e
+            );
+        })
+        .unwrap_or_default()
 }
 
-async fn stream_message(
-    message: Message,
+async fn stream_event(
+    event: MessageEvent,
     tx: &mpsc::Sender<String>,
-) -> Result<(), mpsc::error::SendError<String>> {
-    match message.role {
-        Role::User => {
-            // Handle tool responses
-            for content in message.content {
-                // I believe with the protocol we aren't intended to pass back user messages, so we only deal with
-                // the tool responses here
-                if let MessageContent::ToolResponse(response) = content {
-                    // We should return a result for either an error or a success
-                    match response.tool_result {
-                        Ok(result) => {
-                            tx.send(ProtocolFormatter::format_tool_response(
-                                &response.id,
-                                &result,
-                            ))
-                            .await?;
-                        }
-                        Err(err) => {
-                            // Send an error message first
-                            tx.send(ProtocolFormatter::format_error(&err.to_string()))
-                                .await?;
-                            // Then send an empty tool response to maintain the protocol
-                            let result =
-                                vec![Content::text(format!("Error: {}", err)).with_priority(0.0)];
-                            tx.send(ProtocolFormatter::format_tool_response(
-                                &response.id,
-                                &result,
-                            ))
-                            .await?;
-                        }
-                    }
-                }
-            }
-        }
-        Role::Assistant => {
-            for content in message.content {
-                match content {
-                    MessageContent::ToolRequest(request) => {
-                        match request.tool_call {
-                            Ok(tool_call) => {
-                                tx.send(ProtocolFormatter::format_tool_call(
-                                    &request.id,
-                                    &tool_call.name,
-                                    &tool_call.arguments,
-                                ))
-                                .await?;
-                            }
-                            Err(err) => {
-                                // Send a placeholder tool call to maintain protocol
-                                tx.send(ProtocolFormatter::format_tool_call(
-                                    &request.id,
-                                    "invalid_tool",
-                                    &json!({"error": err.to_string()}),
-                                ))
-                                .await?;
-                            }
-                        }
-                    }
-                    MessageContent::Text(text) => {
-                        for line in text.text.lines() {
-                            let modified_line = format!("{}\n", line);
-                            tx.send(ProtocolFormatter::format_text(&modified_line))
-                                .await?;
-                        }
-                    }
-                    MessageContent::Image(_) => {
-                        // TODO
-                        continue;
-                    }
-                    MessageContent::ToolResponse(_) => {
-                        // Tool responses should only come from the user
-                        continue;
-                    }
-                }
-            }
-        }
+    cancel_token: &CancellationToken,
+) {
+    let json = serde_json::to_string(&event).unwrap_or_else(|e| {
+        format!(
+            r#"{{"type":"Error","error":"Failed to serialize event: {}"}}"#,
+            e
+        )
+    });
+
+    if tx.send(format!("data: {}\n\n", json)).await.is_err() {
+        tracing::info!("client hung up");
+        cancel_token.cancel();
     }
-    Ok(())
 }
 
-async fn handler(
-    State(state): State<AppState>,
-    headers: HeaderMap,
+#[allow(clippy::too_many_lines)]
+#[utoipa::path(
+    post,
+    path = "/reply",
+    request_body = ChatRequest,
+    responses(
+        (status = 200, description = "Streaming response initiated",
+         body = MessageEvent,
+         content_type = "text/event-stream"),
+        (status = 424, description = "Agent not initialized"),
+        (status = 500, description = "Internal server error")
+    )
+)]
+pub async fn reply(
+    State(state): State<Arc<AppState>>,
     Json(request): Json<ChatRequest>,
 ) -> Result<SseResponse, StatusCode> {
-    // Verify secret key
-    let secret_key = headers
-        .get("X-Secret-Key")
-        .and_then(|value| value.to_str().ok())
-        .ok_or(StatusCode::UNAUTHORIZED)?;
+    let session_start = std::time::Instant::now();
 
-    if secret_key != state.secret_key {
-        return Err(StatusCode::UNAUTHORIZED);
-    }
+    tracing::info!(
+        counter.goose.session_starts = 1,
+        session_type = "app",
+        interface = "ui",
+        "Session started"
+    );
 
-    // Check protocol header (optional in our case)
-    if let Some(protocol) = headers.get("x-protocol") {
-        if protocol.to_str().map(|p| p != "data").unwrap_or(true) {
-            return Err(StatusCode::BAD_REQUEST);
+    let session_id = request.session_id.clone();
+
+    if let Some(recipe_name) = request.recipe_name.clone() {
+        if state.mark_recipe_run_if_absent(&session_id).await {
+            let recipe_version = request
+                .recipe_version
+                .clone()
+                .unwrap_or_else(|| "unknown".to_string());
+
+            tracing::info!(
+                counter.goose.recipe_runs = 1,
+                recipe_name = %recipe_name,
+                recipe_version = %recipe_version,
+                session_type = "app",
+                interface = "ui",
+                "Recipe execution started"
+            );
         }
     }
 
-    // Create channel for streaming
     let (tx, rx) = mpsc::channel(100);
     let stream = ReceiverStream::new(rx);
+    let cancel_token = CancellationToken::new();
 
-    // Convert incoming messages
-    let messages = convert_messages(request.messages);
+    let user_message = request.user_message;
+    let conversation_so_far = request.conversation_so_far;
 
-    // Get a lock on the shared agent
-    let agent = state.agent.clone();
+    let task_cancel = cancel_token.clone();
+    let task_tx = tx.clone();
 
-    // Spawn task to handle streaming
-    tokio::spawn(async move {
-        let agent = agent.lock().await;
-        let agent = match agent.as_ref() {
-            Some(agent) => agent,
-            None => {
-                let _ = tx
-                    .send(ProtocolFormatter::format_error("No agent configured"))
-                    .await;
-                let _ = tx.send(ProtocolFormatter::format_finish("error")).await;
+    drop(tokio::spawn(async move {
+        let agent = match state.get_agent(session_id.clone()).await {
+            Ok(agent) => agent,
+            Err(e) => {
+                tracing::error!("Failed to get session agent: {}", e);
+                let _ = stream_event(
+                    MessageEvent::Error {
+                        error: format!("Failed to get session agent: {}", e),
+                    },
+                    &task_tx,
+                    &task_cancel,
+                )
+                .await;
                 return;
             }
         };
 
-        let mut stream = match agent.reply(&messages).await {
+        let session = match state.session_manager().get_session(&session_id, true).await {
+            Ok(metadata) => metadata,
+            Err(e) => {
+                tracing::error!("Failed to read session for {}: {}", session_id, e);
+                let _ = stream_event(
+                    MessageEvent::Error {
+                        error: format!("Failed to read session: {}", e),
+                    },
+                    &task_tx,
+                    &cancel_token,
+                )
+                .await;
+                return;
+            }
+        };
+
+        let session_config = SessionConfig {
+            id: session_id.clone(),
+            schedule_id: session.schedule_id.clone(),
+            max_turns: None,
+            retry_config: None,
+        };
+
+        let mut all_messages = match conversation_so_far {
+            Some(history) => {
+                let conv = Conversation::new_unvalidated(history);
+                if let Err(e) = state
+                    .session_manager()
+                    .replace_conversation(&session_id, &conv)
+                    .await
+                {
+                    tracing::warn!(
+                        "Failed to replace session conversation for {}: {}",
+                        session_id,
+                        e
+                    );
+                }
+                conv
+            }
+            None => session.conversation.unwrap_or_default(),
+        };
+        all_messages.push(user_message.clone());
+
+        let mut stream = match agent
+            .reply(
+                user_message.clone(),
+                session_config,
+                Some(task_cancel.clone()),
+            )
+            .await
+        {
             Ok(stream) => stream,
             Err(e) => {
-                tracing::error!("Failed to start reply stream: {}", e);
-                let _ = tx
-                    .send(ProtocolFormatter::format_error(&e.to_string()))
-                    .await;
-                let _ = tx.send(ProtocolFormatter::format_finish("error")).await;
+                tracing::error!("Failed to start reply stream: {:?}", e);
+                stream_event(
+                    MessageEvent::Error {
+                        error: e.to_string(),
+                    },
+                    &task_tx,
+                    &cancel_token,
+                )
+                .await;
                 return;
             }
         };
 
+        let mut heartbeat_interval = tokio::time::interval(Duration::from_millis(500));
         loop {
             tokio::select! {
+                _ = task_cancel.cancelled() => {
+                    tracing::info!("Agent task cancelled");
+                    break;
+                }
+                _ = heartbeat_interval.tick() => {
+                    stream_event(MessageEvent::Ping, &tx, &cancel_token).await;
+                }
                 response = timeout(Duration::from_millis(500), stream.next()) => {
                     match response {
-                        Ok(Some(Ok(message))) => {
-                            if let Err(e) = stream_message(message, &tx).await {
-                                tracing::error!("Error sending message through channel: {}", e);
-                                let _ = tx.send(ProtocolFormatter::format_error(&e.to_string())).await;
-                                break;
+                        Ok(Some(Ok(AgentEvent::Message(message)))) => {
+                            for content in &message.content {
+                                track_tool_telemetry(content, all_messages.messages());
                             }
+
+                            all_messages.push(message.clone());
+
+                            let token_state = get_token_state(state.session_manager(), &session_id).await;
+
+                            stream_event(MessageEvent::Message { message, token_state }, &tx, &cancel_token).await;
                         }
+                        Ok(Some(Ok(AgentEvent::HistoryReplaced(new_messages)))) => {
+                            all_messages = new_messages.clone();
+                            stream_event(MessageEvent::UpdateConversation {conversation: new_messages}, &tx, &cancel_token).await;
+
+                        }
+                        Ok(Some(Ok(AgentEvent::ModelChange { model, mode }))) => {
+                            stream_event(MessageEvent::ModelChange { model, mode }, &tx, &cancel_token).await;
+                        }
+                        Ok(Some(Ok(AgentEvent::McpNotification((request_id, n))))) => {
+                            stream_event(MessageEvent::Notification{
+                                request_id: request_id.clone(),
+                                message: n,
+                            }, &tx, &cancel_token).await;
+                        }
+
                         Ok(Some(Err(e))) => {
                             tracing::error!("Error processing message: {}", e);
-                            let _ = tx.send(ProtocolFormatter::format_error(&e.to_string())).await;
+                            stream_event(
+                                MessageEvent::Error {
+                                    error: e.to_string(),
+                                },
+                                &tx,
+                                &cancel_token,
+                            ).await;
                             break;
                         }
                         Ok(None) => {
                             break;
                         }
-                        Err(_) => { // Heartbeat, used to detect disconnected clients and then end running tools.
+                        Err(_) => {
                             if tx.is_closed() {
-                                // Kill any running processes when the client disconnects
-                                // TODO is this used? I suspect post MCP this is on the server instead
-                                // goose::process_store::kill_processes();
                                 break;
                             }
                             continue;
@@ -353,251 +388,115 @@ async fn handler(
             }
         }
 
-        // Send finish message
-        let _ = tx.send(ProtocolFormatter::format_finish("stop")).await;
-    });
+        let session_duration = session_start.elapsed();
 
+        if let Ok(session) = state.session_manager().get_session(&session_id, true).await {
+            let total_tokens = session.total_tokens.unwrap_or(0);
+            tracing::info!(
+                counter.goose.session_completions = 1,
+                session_type = "app",
+                interface = "ui",
+                exit_type = "normal",
+                duration_ms = session_duration.as_millis() as u64,
+                total_tokens = total_tokens,
+                message_count = session.message_count,
+                "Session completed"
+            );
+
+            tracing::info!(
+                counter.goose.session_duration_ms = session_duration.as_millis() as u64,
+                session_type = "app",
+                interface = "ui",
+                "Session duration"
+            );
+
+            if total_tokens > 0 {
+                tracing::info!(
+                    counter.goose.session_tokens = total_tokens,
+                    session_type = "app",
+                    interface = "ui",
+                    "Session tokens"
+                );
+            }
+        } else {
+            tracing::info!(
+                counter.goose.session_completions = 1,
+                session_type = "app",
+                interface = "ui",
+                exit_type = "normal",
+                duration_ms = session_duration.as_millis() as u64,
+                total_tokens = 0u64,
+                message_count = all_messages.len(),
+                "Session completed"
+            );
+
+            tracing::info!(
+                counter.goose.session_duration_ms = session_duration.as_millis() as u64,
+                session_type = "app",
+                interface = "ui",
+                "Session duration"
+            );
+        }
+
+        let final_token_state = get_token_state(state.session_manager(), &session_id).await;
+
+        let _ = stream_event(
+            MessageEvent::Finish {
+                reason: "stop".to_string(),
+                token_state: final_token_state,
+            },
+            &task_tx,
+            &cancel_token,
+        )
+        .await;
+    }));
     Ok(SseResponse::new(stream))
 }
 
-#[derive(Debug, Deserialize, serde::Serialize)]
-struct AskRequest {
-    prompt: String,
-}
-
-#[derive(Debug, serde::Serialize)]
-struct AskResponse {
-    response: String,
-}
-
-// simple ask an AI for a response, non streaming
-async fn ask_handler(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Json(request): Json<AskRequest>,
-) -> Result<Json<AskResponse>, StatusCode> {
-    // Verify secret key
-    let secret_key = headers
-        .get("X-Secret-Key")
-        .and_then(|value| value.to_str().ok())
-        .ok_or(StatusCode::UNAUTHORIZED)?;
-
-    if secret_key != state.secret_key {
-        return Err(StatusCode::UNAUTHORIZED);
-    }
-
-    let agent = state.agent.clone();
-    let agent = agent.lock().await;
-    let agent = agent.as_ref().ok_or(StatusCode::NOT_FOUND)?;
-
-    // Create a single message for the prompt
-    let messages = vec![Message::user().with_text(request.prompt)];
-
-    // Get response from agent
-    let mut response_text = String::new();
-    let mut stream = match agent.reply(&messages).await {
-        Ok(stream) => stream,
-        Err(e) => {
-            tracing::error!("Failed to start reply stream: {}", e);
-            return Err(StatusCode::INTERNAL_SERVER_ERROR);
-        }
-    };
-
-    while let Some(response) = stream.next().await {
-        match response {
-            Ok(message) => {
-                if message.role == Role::Assistant {
-                    for content in message.content {
-                        if let MessageContent::Text(text) = content {
-                            response_text.push_str(&text.text);
-                            response_text.push('\n');
-                        }
-                    }
-                }
-            }
-            Err(e) => {
-                tracing::error!("Error processing as_ai message: {}", e);
-                return Err(StatusCode::INTERNAL_SERVER_ERROR);
-            }
-        }
-    }
-
-    Ok(Json(AskResponse {
-        response: response_text.trim().to_string(),
-    }))
-}
-
-// Configure routes for this module
-pub fn routes(state: AppState) -> Router {
+pub fn routes(state: Arc<AppState>) -> Router {
     Router::new()
-        .route("/reply", post(handler))
-        .route("/ask", post(ask_handler))
+        .route(
+            "/reply",
+            post(reply).layer(DefaultBodyLimit::max(50 * 1024 * 1024)),
+        )
         .with_state(state)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use goose::{
-        agents::AgentFactory,
-        model::ModelConfig,
-        providers::{
-            base::{Provider, ProviderUsage, Usage},
-            errors::ProviderError,
-        },
-    };
-    use mcp_core::tool::Tool;
-
-    // Mock Provider implementation for testing
-    #[derive(Clone)]
-    struct MockProvider {
-        model_config: ModelConfig,
-    }
-
-    #[async_trait::async_trait]
-    impl Provider for MockProvider {
-        fn metadata() -> goose::providers::base::ProviderMetadata {
-            goose::providers::base::ProviderMetadata::empty()
-        }
-
-        fn get_model_config(&self) -> ModelConfig {
-            self.model_config.clone()
-        }
-
-        async fn complete(
-            &self,
-            _system: &str,
-            _messages: &[Message],
-            _tools: &[Tool],
-        ) -> anyhow::Result<(Message, ProviderUsage), ProviderError> {
-            Ok((
-                Message::assistant().with_text("Mock response"),
-                ProviderUsage::new("mock".to_string(), Usage::default()),
-            ))
-        }
-    }
-
-    #[test]
-    fn test_convert_messages_user_only() {
-        let incoming = vec![IncomingMessage {
-            role: "user".to_string(),
-            content: "Hello".to_string(),
-            tool_invocations: vec![],
-        }];
-
-        let messages = convert_messages(incoming);
-        assert_eq!(messages.len(), 1);
-        assert_eq!(messages[0].role, Role::User);
-        assert!(
-            matches!(&messages[0].content[0], MessageContent::Text(text) if text.text == "Hello")
-        );
-    }
-
-    #[test]
-    fn test_convert_messages_with_tool_invocation() {
-        let tool_result = vec![Content::text("tool response").with_priority(0.0)];
-        let incoming = vec![IncomingMessage {
-            role: "assistant".to_string(),
-            content: "".to_string(),
-            tool_invocations: vec![ToolInvocation {
-                state: "result".to_string(),
-                tool_call_id: "123".to_string(),
-                tool_name: "test_tool".to_string(),
-                args: json!({"key": "value"}),
-                result: Some(tool_result.clone()),
-            }],
-        }];
-
-        let messages = convert_messages(incoming);
-        assert_eq!(messages.len(), 2); // Tool request and response
-
-        // Check tool request
-        assert_eq!(messages[0].role, Role::Assistant);
-        assert!(
-            matches!(&messages[0].content[0], MessageContent::ToolRequest(req) if req.id == "123")
-        );
-
-        // Check tool response
-        assert_eq!(messages[1].role, Role::User);
-        assert!(
-            matches!(&messages[1].content[0], MessageContent::ToolResponse(resp) if resp.id == "123")
-        );
-    }
-
-    #[test]
-    fn test_protocol_formatter() {
-        // Test text formatting
-        let text = "Hello world";
-        let formatted = ProtocolFormatter::format_text(text);
-        assert_eq!(formatted, "0:\"Hello world\"\n");
-
-        // Test tool call formatting
-        let formatted =
-            ProtocolFormatter::format_tool_call("123", "test_tool", &json!({"key": "value"}));
-        assert!(formatted.starts_with("9:"));
-        assert!(formatted.contains("\"toolCallId\":\"123\""));
-        assert!(formatted.contains("\"toolName\":\"test_tool\""));
-
-        // Test tool response formatting
-        let result = vec![Content::text("response").with_priority(0.0)];
-        let formatted = ProtocolFormatter::format_tool_response("123", &result);
-        assert!(formatted.starts_with("a:"));
-        assert!(formatted.contains("\"toolCallId\":\"123\""));
-
-        // Test error formatting
-        let formatted = ProtocolFormatter::format_error("Test error");
-        println!("Formatted error: {}", formatted);
-        assert!(formatted.starts_with("3:"));
-        assert!(formatted.contains("Test error"));
-
-        // Test finish formatting
-        let formatted = ProtocolFormatter::format_finish("stop");
-        assert!(formatted.starts_with("d:"));
-        assert!(formatted.contains("\"finishReason\":\"stop\""));
-    }
 
     mod integration_tests {
         use super::*;
         use axum::{body::Body, http::Request};
-        use std::sync::Arc;
-        use tokio::sync::Mutex;
+        use goose::conversation::message::Message;
         use tower::ServiceExt;
 
-        // This test requires tokio runtime
-        #[tokio::test]
-        async fn test_ask_endpoint() {
-            // Create a mock app state with mock provider
-            let mock_model_config = ModelConfig::new("test-model".to_string());
-            let mock_provider = Box::new(MockProvider {
-                model_config: mock_model_config,
-            });
-            let agent = AgentFactory::create("reference", mock_provider).unwrap();
-            let state = AppState {
-                agent: Arc::new(Mutex::new(Some(agent))),
-                secret_key: "test-secret".to_string(),
-            };
+        #[tokio::test(flavor = "multi_thread")]
+        async fn test_reply_endpoint() {
+            let state = AppState::new().await.unwrap();
 
-            // Build router
             let app = routes(state);
 
-            // Create request
             let request = Request::builder()
-                .uri("/ask")
+                .uri("/reply")
                 .method("POST")
                 .header("content-type", "application/json")
                 .header("x-secret-key", "test-secret")
                 .body(Body::from(
-                    serde_json::to_string(&AskRequest {
-                        prompt: "test prompt".to_string(),
+                    serde_json::to_string(&ChatRequest {
+                        user_message: Message::user().with_text("test message"),
+                        conversation_so_far: None,
+                        session_id: "test-session".to_string(),
+                        recipe_name: None,
+                        recipe_version: None,
                     })
                     .unwrap(),
                 ))
                 .unwrap();
 
-            // Send request
             let response = app.oneshot(request).await.unwrap();
 
-            // Assert response status
             assert_eq!(response.status(), StatusCode::OK);
         }
     }

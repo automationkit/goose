@@ -1,13 +1,23 @@
 use anyhow::Result;
-use dotenv::dotenv;
-use goose::message::{Message, MessageContent};
+use dotenvy::dotenv;
+use goose::conversation::message::{Message, MessageContent};
+use goose::providers::anthropic::ANTHROPIC_DEFAULT_MODEL;
+use goose::providers::azure::AZURE_DEFAULT_MODEL;
 use goose::providers::base::Provider;
+use goose::providers::bedrock::BEDROCK_DEFAULT_MODEL;
+use goose::providers::create_with_named_model;
+use goose::providers::databricks::DATABRICKS_DEFAULT_MODEL;
 use goose::providers::errors::ProviderError;
-use goose::providers::{
-    anthropic, azure, bedrock, databricks, google, groq, ollama, openai, openrouter,
-};
-use mcp_core::content::Content;
-use mcp_core::tool::Tool;
+use goose::providers::google::GOOGLE_DEFAULT_MODEL;
+use goose::providers::litellm::LITELLM_DEFAULT_MODEL;
+use goose::providers::ollama::OLLAMA_DEFAULT_MODEL;
+use goose::providers::openai::OPEN_AI_DEFAULT_MODEL;
+use goose::providers::sagemaker_tgi::SAGEMAKER_TGI_DEFAULT_MODEL;
+use goose::providers::snowflake::SNOWFLAKE_DEFAULT_MODEL;
+use goose::providers::xai::XAI_DEFAULT_MODEL;
+use rmcp::model::{AnnotateAble, Content, RawImageContent};
+use rmcp::model::{CallToolRequestParam, Tool};
+use rmcp::object;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::Mutex;
@@ -75,18 +85,14 @@ lazy_static::lazy_static! {
     static ref ENV_LOCK: Mutex<()> = Mutex::new(());
 }
 
-/// Generic test harness for any Provider implementation
 struct ProviderTester {
-    provider: Box<dyn Provider + Send + Sync>,
+    provider: Arc<dyn Provider>,
     name: String,
 }
 
 impl ProviderTester {
-    fn new<T: Provider + Send + Sync + 'static>(provider: T, name: String) -> Self {
-        Self {
-            provider: Box::new(provider),
-            name,
-        }
+    fn new(provider: Arc<dyn Provider>, name: String) -> Self {
+        Self { provider, name }
     }
 
     async fn test_basic_response(&self) -> Result<()> {
@@ -97,14 +103,12 @@ impl ProviderTester {
             .complete("You are a helpful assistant.", &[message], &[])
             .await?;
 
-        // For a basic response, we expect a single text response
         assert_eq!(
             response.content.len(),
             1,
             "Expected single content item in response"
         );
 
-        // Verify we got a text response
         assert!(
             matches!(response.content[0], MessageContent::Text(_)),
             "Expected text response"
@@ -117,7 +121,7 @@ impl ProviderTester {
         let weather_tool = Tool::new(
             "get_weather",
             "Get the weather for a location",
-            serde_json::json!({
+            object!({
                 "type": "object",
                 "required": ["location"],
                 "properties": {
@@ -135,8 +139,8 @@ impl ProviderTester {
             .provider
             .complete(
                 "You are a helpful weather assistant.",
-                &[message.clone()],
-                &[weather_tool.clone()],
+                std::slice::from_ref(&message),
+                std::slice::from_ref(&weather_tool),
             )
             .await?;
 
@@ -144,7 +148,6 @@ impl ProviderTester {
         dbg!(&response1);
         println!("===================");
 
-        // Verify we got a tool request
         assert!(
             response1
                 .content
@@ -157,14 +160,15 @@ impl ProviderTester {
             .content
             .iter()
             .filter_map(|message| message.as_tool_request())
-            .last()
+            .next_back()
             .expect("got tool request")
             .id;
 
         let weather = Message::user().with_tool_response(
             id,
-            Ok(vec![Content::text(
-                "
+            Ok(rmcp::model::CallToolResult {
+                content: vec![Content::text(
+                    "
                   50°F°C
                   Precipitation: 0%
                   Humidity: 84%
@@ -172,10 +176,13 @@ impl ProviderTester {
                   Weather
                   Saturday 9:00 PM
                   Clear",
-            )]),
+                )],
+                structured_content: None,
+                is_error: Some(false),
+                meta: None,
+            }),
         );
 
-        // Verify we construct a valid payload including the request/response pair for the next inference
         let (response2, _) = self
             .provider
             .complete(
@@ -201,7 +208,6 @@ impl ProviderTester {
     }
 
     async fn test_context_length_exceeded_error(&self) -> Result<()> {
-        // Google Gemini has a really long context window
         let large_message_content = if self.name.to_lowercase() == "google" {
             "hello ".repeat(1_300_000)
         } else {
@@ -213,7 +219,6 @@ impl ProviderTester {
             Message::assistant().with_text("hey! I think it's 4."),
             Message::user().with_text(&large_message_content),
             Message::assistant().with_text("heyy!!"),
-            // Messages before this mark should be truncated
             Message::user().with_text("what's the meaning of life?"),
             Message::assistant().with_text("the meaning of life is 42"),
             Message::user().with_text(
@@ -221,19 +226,16 @@ impl ProviderTester {
             ),
         ];
 
-        // Test that we get ProviderError::ContextLengthExceeded when the context window is exceeded
         let result = self
             .provider
             .complete("You are a helpful assistant.", &messages, &[])
             .await;
 
-        // Print some debug info
         println!("=== {}::context_length_exceeded_error ===", self.name);
         dbg!(&result);
         println!("===================");
 
-        // Ollama and OpenRouter truncate by default even when the context window is exceeded
-        if self.name.to_lowercase() == "ollama" || self.name.to_lowercase() == "openrouter" {
+        if self.name.to_lowercase() == "ollama" {
             assert!(
                 result.is_ok(),
                 "Expected to succeed because of default truncation"
@@ -253,11 +255,108 @@ impl ProviderTester {
         Ok(())
     }
 
-    /// Run all provider tests
+    async fn test_image_content_support(&self) -> Result<()> {
+        use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
+        use goose::conversation::message::Message;
+        use std::fs;
+
+        let image_path = "crates/goose/examples/test_assets/test_image.png";
+        let image_data = match fs::read(image_path) {
+            Ok(data) => data,
+            Err(_) => {
+                println!(
+                    "Test image not found at {}, skipping image test",
+                    image_path
+                );
+                return Ok(());
+            }
+        };
+
+        let base64_image = BASE64.encode(image_data);
+        let image_content = RawImageContent {
+            data: base64_image,
+            mime_type: "image/png".to_string(),
+            meta: None,
+        }
+        .no_annotation();
+
+        let message_with_image =
+            Message::user().with_image(image_content.data.clone(), image_content.mime_type.clone());
+
+        let result = self
+            .provider
+            .complete(
+                "You are a helpful assistant. Describe what you see in the image briefly.",
+                &[message_with_image],
+                &[],
+            )
+            .await;
+
+        println!("=== {}::image_content_support ===", self.name);
+        let (response, _) = result?;
+        println!("Image response: {:?}", response);
+        assert!(
+            response
+                .content
+                .iter()
+                .any(|content| matches!(content, MessageContent::Text(_))),
+            "Expected text response for image"
+        );
+        println!("===================");
+
+        let screenshot_tool = Tool::new(
+            "get_screenshot",
+            "Get a screenshot of the current screen",
+            object!({
+                "type": "object",
+                "properties": {}
+            }),
+        );
+
+        let user_message = Message::user().with_text("Take a screenshot please");
+        let tool_request = Message::assistant().with_tool_request(
+            "test_id",
+            Ok(CallToolRequestParam {
+                task: None,
+                name: "get_screenshot".into(),
+                arguments: Some(object!({})),
+            }),
+        );
+        let tool_response = Message::user().with_tool_response(
+            "test_id",
+            Ok(rmcp::model::CallToolResult {
+                content: vec![Content::image(
+                    image_content.data.clone(),
+                    image_content.mime_type.clone(),
+                )],
+                structured_content: None,
+                is_error: Some(false),
+                meta: None,
+            }),
+        );
+
+        let result2 = self
+            .provider
+            .complete(
+                "You are a helpful assistant.",
+                &[user_message, tool_request, tool_response],
+                &[screenshot_tool],
+            )
+            .await;
+
+        println!("=== {}::tool_image_response ===", self.name);
+        let (response, _) = result2?;
+        println!("Tool image response: {:?}", response);
+        println!("===================");
+
+        Ok(())
+    }
+
     async fn run_test_suite(&self) -> Result<()> {
         self.test_basic_response().await?;
         self.test_tool_usage().await?;
         self.test_context_length_exceeded_error().await?;
+        self.test_image_content_support().await?;
         Ok(())
     }
 }
@@ -268,73 +367,74 @@ fn load_env() {
     }
 }
 
-/// Helper function to run a provider test with proper error handling and reporting
-async fn test_provider<F, T>(
+async fn test_provider(
     name: &str,
+    model_name: &str,
     required_vars: &[&str],
     env_modifications: Option<HashMap<&str, Option<String>>>,
-    provider_fn: F,
-) -> Result<()>
-where
-    F: FnOnce() -> T,
-    T: Provider + Send + Sync + 'static,
-{
-    // We start off as failed, so that if the process panics it is seen as a failure
+) -> Result<()> {
     TEST_REPORT.record_fail(name);
 
-    // Take exclusive access to environment modifications
-    let lock = ENV_LOCK.lock().unwrap();
+    let original_env = {
+        let _lock = ENV_LOCK.lock().unwrap();
 
-    load_env();
+        load_env();
 
-    // Save current environment state for required vars and modified vars
-    let mut original_env = HashMap::new();
-    for &var in required_vars {
-        if let Ok(val) = std::env::var(var) {
-            original_env.insert(var, val);
-        }
-    }
-    if let Some(mods) = &env_modifications {
-        for &var in mods.keys() {
+        let mut original_env = HashMap::new();
+        for &var in required_vars {
             if let Ok(val) = std::env::var(var) {
                 original_env.insert(var, val);
             }
         }
-    }
+        if let Some(mods) = &env_modifications {
+            for &var in mods.keys() {
+                if let Ok(val) = std::env::var(var) {
+                    original_env.insert(var, val);
+                }
+            }
+        }
 
-    // Apply any environment modifications
-    if let Some(mods) = &env_modifications {
-        for (&var, value) in mods.iter() {
-            match value {
-                Some(val) => std::env::set_var(var, val),
-                None => std::env::remove_var(var),
+        if let Some(mods) = &env_modifications {
+            for (&var, value) in mods.iter() {
+                match value {
+                    Some(val) => std::env::set_var(var, val),
+                    None => std::env::remove_var(var),
+                }
+            }
+        }
+
+        let missing_vars = required_vars.iter().any(|var| std::env::var(var).is_err());
+        if missing_vars {
+            println!("Skipping {} tests - credentials not configured", name);
+            TEST_REPORT.record_skip(name);
+            return Ok(());
+        }
+
+        original_env
+    };
+
+    let provider = match create_with_named_model(&name.to_lowercase(), model_name).await {
+        Ok(p) => p,
+        Err(e) => {
+            println!("Skipping {} tests - failed to create provider: {}", name, e);
+            TEST_REPORT.record_skip(name);
+            return Ok(());
+        }
+    };
+
+    {
+        let _lock = ENV_LOCK.lock().unwrap();
+        for (&var, value) in original_env.iter() {
+            std::env::set_var(var, value);
+        }
+        if let Some(mods) = env_modifications {
+            for &var in mods.keys() {
+                if !original_env.contains_key(var) {
+                    std::env::remove_var(var);
+                }
             }
         }
     }
-
-    // Setup the provider
-    let missing_vars = required_vars.iter().any(|var| std::env::var(var).is_err());
-    if missing_vars {
-        println!("Skipping {} tests - credentials not configured", name);
-        TEST_REPORT.record_skip(name);
-        return Ok(());
-    }
-
-    let provider = provider_fn();
-
-    // Restore original environment
-    for (&var, value) in original_env.iter() {
-        std::env::set_var(var, value);
-    }
-    if let Some(mods) = env_modifications {
-        for &var in mods.keys() {
-            if !original_env.contains_key(var) {
-                std::env::remove_var(var);
-            }
-        }
-    }
-
-    std::mem::drop(lock);
 
     let tester = ProviderTester::new(provider, name.to_string());
     match tester.run_test_suite().await {
@@ -352,26 +452,20 @@ where
 
 #[tokio::test]
 async fn test_openai_provider() -> Result<()> {
-    test_provider(
-        "OpenAI",
-        &["OPENAI_API_KEY"],
-        None,
-        openai::OpenAiProvider::default,
-    )
-    .await
+    test_provider("openai", OPEN_AI_DEFAULT_MODEL, &["OPENAI_API_KEY"], None).await
 }
 
 #[tokio::test]
 async fn test_azure_provider() -> Result<()> {
     test_provider(
         "Azure",
+        AZURE_DEFAULT_MODEL,
         &[
             "AZURE_OPENAI_API_KEY",
             "AZURE_OPENAI_ENDPOINT",
             "AZURE_OPENAI_DEPLOYMENT_NAME",
         ],
         None,
-        azure::AzureProvider::default,
     )
     .await
 }
@@ -380,26 +474,23 @@ async fn test_azure_provider() -> Result<()> {
 async fn test_bedrock_provider_long_term_credentials() -> Result<()> {
     test_provider(
         "Bedrock",
+        BEDROCK_DEFAULT_MODEL,
         &["AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY"],
         None,
-        bedrock::BedrockProvider::default,
     )
     .await
 }
 
 #[tokio::test]
 async fn test_bedrock_provider_aws_profile_credentials() -> Result<()> {
-    let env_mods = HashMap::from_iter([
-        // Ensure to unset long-term credentials to use AWS Profile provider
-        ("AWS_ACCESS_KEY_ID", None),
-        ("AWS_SECRET_ACCESS_KEY", None),
-    ]);
+    let env_mods =
+        HashMap::from_iter([("AWS_ACCESS_KEY_ID", None), ("AWS_SECRET_ACCESS_KEY", None)]);
 
     test_provider(
-        "Bedrock AWS Profile Credentials",
+        "Bedrock",
+        BEDROCK_DEFAULT_MODEL,
         &["AWS_PROFILE"],
         Some(env_mods),
-        bedrock::BedrockProvider::default,
     )
     .await
 }
@@ -408,50 +499,25 @@ async fn test_bedrock_provider_aws_profile_credentials() -> Result<()> {
 async fn test_databricks_provider() -> Result<()> {
     test_provider(
         "Databricks",
+        DATABRICKS_DEFAULT_MODEL,
         &["DATABRICKS_HOST", "DATABRICKS_TOKEN"],
         None,
-        databricks::DatabricksProvider::default,
-    )
-    .await
-}
-
-#[tokio::test]
-async fn test_databricks_provider_oauth() -> Result<()> {
-    let mut env_mods = HashMap::new();
-    env_mods.insert("DATABRICKS_TOKEN", None);
-
-    test_provider(
-        "Databricks OAuth",
-        &["DATABRICKS_HOST"],
-        Some(env_mods),
-        databricks::DatabricksProvider::default,
     )
     .await
 }
 
 #[tokio::test]
 async fn test_ollama_provider() -> Result<()> {
-    test_provider(
-        "Ollama",
-        &["OLLAMA_HOST"],
-        None,
-        ollama::OllamaProvider::default,
-    )
-    .await
-}
-
-#[tokio::test]
-async fn test_groq_provider() -> Result<()> {
-    test_provider("Groq", &["GROQ_API_KEY"], None, groq::GroqProvider::default).await
+    test_provider("Ollama", OLLAMA_DEFAULT_MODEL, &["OLLAMA_HOST"], None).await
 }
 
 #[tokio::test]
 async fn test_anthropic_provider() -> Result<()> {
     test_provider(
         "Anthropic",
+        ANTHROPIC_DEFAULT_MODEL,
         &["ANTHROPIC_API_KEY"],
         None,
-        anthropic::AnthropicProvider::default,
     )
     .await
 }
@@ -460,25 +526,61 @@ async fn test_anthropic_provider() -> Result<()> {
 async fn test_openrouter_provider() -> Result<()> {
     test_provider(
         "OpenRouter",
+        OPEN_AI_DEFAULT_MODEL,
         &["OPENROUTER_API_KEY"],
         None,
-        openrouter::OpenRouterProvider::default,
     )
     .await
 }
 
 #[tokio::test]
 async fn test_google_provider() -> Result<()> {
+    test_provider("Google", GOOGLE_DEFAULT_MODEL, &["GOOGLE_API_KEY"], None).await
+}
+
+#[tokio::test]
+async fn test_snowflake_provider() -> Result<()> {
     test_provider(
-        "Google",
-        &["GOOGLE_API_KEY"],
+        "Snowflake",
+        SNOWFLAKE_DEFAULT_MODEL,
+        &["SNOWFLAKE_HOST", "SNOWFLAKE_TOKEN"],
         None,
-        google::GoogleProvider::default,
     )
     .await
 }
 
-// Print the final test report
+#[tokio::test]
+async fn test_sagemaker_tgi_provider() -> Result<()> {
+    test_provider(
+        "SageMakerTgi",
+        SAGEMAKER_TGI_DEFAULT_MODEL,
+        &["SAGEMAKER_ENDPOINT_NAME"],
+        None,
+    )
+    .await
+}
+
+#[tokio::test]
+async fn test_litellm_provider() -> Result<()> {
+    if std::env::var("LITELLM_HOST").is_err() {
+        println!("LITELLM_HOST not set, skipping test");
+        TEST_REPORT.record_skip("LiteLLM");
+        return Ok(());
+    }
+
+    let env_mods = HashMap::from_iter([
+        ("LITELLM_HOST", Some("http://localhost:4000".to_string())),
+        ("LITELLM_API_KEY", Some("".to_string())),
+    ]);
+
+    test_provider("LiteLLM", LITELLM_DEFAULT_MODEL, &[], Some(env_mods)).await
+}
+
+#[tokio::test]
+async fn test_xai_provider() -> Result<()> {
+    test_provider("Xai", XAI_DEFAULT_MODEL, &["XAI_API_KEY"], None).await
+}
+
 #[ctor::dtor]
 fn print_test_report() {
     TEST_REPORT.print_summary();

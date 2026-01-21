@@ -1,5 +1,12 @@
-import { BaseModal } from './BaseModal';
-import React from 'react';
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from './dialog';
+import { Button } from './button';
 
 export function ConfirmationModal({
   isOpen,
@@ -10,6 +17,7 @@ export function ConfirmationModal({
   confirmLabel = 'Yes',
   cancelLabel = 'No',
   isSubmitting = false,
+  confirmVariant = 'default',
 }: {
   isOpen: boolean;
   title: string;
@@ -19,32 +27,25 @@ export function ConfirmationModal({
   confirmLabel?: string;
   cancelLabel?: string;
   isSubmitting?: boolean; // To handle debounce state
+  confirmVariant?: 'default' | 'destructive' | 'outline' | 'secondary' | 'ghost' | 'link';
 }) {
   return (
-    <BaseModal
-      isOpen={isOpen}
-      title={title}
-      onClose={onCancel}
-      actions={
-        <>
-          <button
-            onClick={onConfirm}
-            disabled={isSubmitting}
-            className="w-full h-[60px] rounded-none border-t dark:border-gray-600 text-indigo-500 hover:bg-indigo-50 dark:hover:bg-indigo-900/20 dark:border-gray-600 text-lg font-regular"
-          >
-            {isSubmitting ? 'Processing...' : confirmLabel}
-          </button>
-          <button
-            onClick={onCancel}
-            disabled={isSubmitting}
-            className="w-full h-[60px] rounded-none border-t dark:border-gray-600 text-gray-400 text-lg font-regular hover:bg-gray-50"
-          >
+    <Dialog open={isOpen} onOpenChange={(open) => !open && onCancel()}>
+      <DialogContent className="sm:max-w-[425px]">
+        <DialogHeader>
+          <DialogTitle>{title}</DialogTitle>
+          <DialogDescription>{message}</DialogDescription>
+        </DialogHeader>
+
+        <DialogFooter className="pt-2">
+          <Button variant="outline" onClick={onCancel} disabled={isSubmitting}>
             {cancelLabel}
-          </button>
-        </>
-      }
-    >
-      <p className="text-sm text-gray-600 dark:text-gray-400 whitespace-pre-wrap">{message}</p>
-    </BaseModal>
+          </Button>
+          <Button variant={confirmVariant} onClick={onConfirm} disabled={isSubmitting}>
+            {isSubmitting ? 'Processing...' : confirmLabel}
+          </Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
   );
 }

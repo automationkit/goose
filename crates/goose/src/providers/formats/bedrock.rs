@@ -1,15 +1,21 @@
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::path::Path;
 
+use crate::mcp_utils::ToolResult;
 use anyhow::{anyhow, bail, Result};
 use aws_sdk_bedrockruntime::types as bedrock;
 use aws_smithy_types::{Document, Number};
+use base64::Engine;
 use chrono::Utc;
-use mcp_core::{Content, ResourceContents, Role, Tool, ToolCall, ToolError, ToolResult};
+use rmcp::model::{
+    object, CallToolRequestParam, Content, ErrorCode, ErrorData, RawContent, ResourceContents,
+    Role, Tool,
+};
 use serde_json::Value;
 
 use super::super::base::Usage;
-use crate::message::{Message, MessageContent};
+use crate::conversation::message::{Message, MessageContent};
 
 pub fn to_bedrock_message(message: &Message) -> Result<bedrock::Message> {
     bedrock::Message::builder()
@@ -28,8 +34,25 @@ pub fn to_bedrock_message(message: &Message) -> Result<bedrock::Message> {
 pub fn to_bedrock_message_content(content: &MessageContent) -> Result<bedrock::ContentBlock> {
     Ok(match content {
         MessageContent::Text(text) => bedrock::ContentBlock::Text(text.text.to_string()),
-        MessageContent::Image(_) => {
-            bail!("Image content is not supported by Bedrock provider yet")
+        MessageContent::ToolConfirmationRequest(_tool_confirmation_request) => {
+            bedrock::ContentBlock::Text("".to_string())
+        }
+        MessageContent::ActionRequired(_action_required) => {
+            bedrock::ContentBlock::Text("".to_string())
+        }
+        MessageContent::Image(image) => {
+            bedrock::ContentBlock::Image(to_bedrock_image(&image.data, &image.mime_type)?)
+        }
+        MessageContent::Thinking(_) => {
+            // Thinking blocks are not supported in Bedrock - skip
+            bedrock::ContentBlock::Text("".to_string())
+        }
+        MessageContent::RedactedThinking(_) => {
+            // Redacted thinking blocks are not supported in Bedrock - skip
+            bedrock::ContentBlock::Text("".to_string())
+        }
+        MessageContent::SystemNotification(_) => {
+            bail!("SystemNotification should not get passed to the provider")
         }
         MessageContent::ToolRequest(tool_req) => {
             let tool_use_id = tool_req.id.to_string();
@@ -37,7 +60,22 @@ pub fn to_bedrock_message_content(content: &MessageContent) -> Result<bedrock::C
                 bedrock::ToolUseBlock::builder()
                     .tool_use_id(tool_use_id)
                     .name(call.name.to_string())
-                    .input(to_bedrock_json(&call.arguments))
+                    .input(to_bedrock_json(&Value::from(call.arguments.clone())))
+                    .build()
+            } else {
+                bedrock::ToolUseBlock::builder()
+                    .tool_use_id(tool_use_id)
+                    .build()
+            }?;
+            bedrock::ContentBlock::ToolUse(tool_use)
+        }
+        MessageContent::FrontendToolRequest(tool_req) => {
+            let tool_use_id = tool_req.id.to_string();
+            let tool_use = if let Ok(call) = tool_req.tool_call.as_ref() {
+                bedrock::ToolUseBlock::builder()
+                    .tool_use_id(tool_use_id)
+                    .name(call.name.to_string())
+                    .input(to_bedrock_json(&Value::from(call.arguments.clone())))
                     .build()
             } else {
                 bedrock::ToolUseBlock::builder()
@@ -48,18 +86,30 @@ pub fn to_bedrock_message_content(content: &MessageContent) -> Result<bedrock::C
         }
         MessageContent::ToolResponse(tool_res) => {
             let content = match &tool_res.tool_result {
-                Ok(content) => Some(
-                    content
+                Ok(result) => Some(
+                    result
+                        .content
                         .iter()
-                        .map(|c| to_bedrock_tool_result_content_block(&tool_res.id, c))
+                        // Filter out content items that have User in their audience
+                        .filter(|c| {
+                            c.audience()
+                                .is_none_or(|audience| !audience.contains(&Role::User))
+                        })
+                        .map(|c| to_bedrock_tool_result_content_block(&tool_res.id, c.clone()))
                         .collect::<Result<_>>()?,
                 ),
-                Err(_) => None,
+                Err(error) => {
+                    // For errors, create a text content block with the error message
+                    Some(vec![bedrock::ToolResultContentBlock::Text(format!(
+                        "The tool call returned the following error:\n{}",
+                        error
+                    ))])
+                }
             };
             bedrock::ContentBlock::ToolResult(
                 bedrock::ToolResultBlock::builder()
                     .tool_use_id(tool_res.id.to_string())
-                    .status(if content.is_some() {
+                    .status(if tool_res.tool_result.is_ok() {
                         bedrock::ToolResultStatus::Success
                     } else {
                         bedrock::ToolResultStatus::Error
@@ -71,16 +121,34 @@ pub fn to_bedrock_message_content(content: &MessageContent) -> Result<bedrock::C
     })
 }
 
+/// Convert MCP Content to Bedrock ToolResultContentBlock
+///
+/// Supports text, images, and document resources. Images are supported
+/// by Bedrock for Anthropic Claude 3 models.
 pub fn to_bedrock_tool_result_content_block(
     tool_use_id: &str,
-    content: &Content,
+    content: Content,
 ) -> Result<bedrock::ToolResultContentBlock> {
-    Ok(match content {
-        Content::Text(text) => bedrock::ToolResultContentBlock::Text(text.text.to_string()),
-        Content::Image(_) => bail!("Image content is not supported by Bedrock provider yet"),
-        Content::Resource(resource) => bedrock::ToolResultContentBlock::Document(
-            to_bedrock_document(tool_use_id, &resource.resource)?,
-        ),
+    Ok(match content.raw {
+        RawContent::Text(text) => bedrock::ToolResultContentBlock::Text(text.text),
+        RawContent::Image(image) => {
+            bedrock::ToolResultContentBlock::Image(to_bedrock_image(&image.data, &image.mime_type)?)
+        }
+        RawContent::ResourceLink(_link) => {
+            bedrock::ToolResultContentBlock::Text("[Resource link]".to_string())
+        }
+        RawContent::Resource(resource) => match &resource.resource {
+            ResourceContents::TextResourceContents { text, .. } => {
+                match to_bedrock_document(tool_use_id, &resource.resource)? {
+                    Some(doc) => bedrock::ToolResultContentBlock::Document(doc),
+                    None => bedrock::ToolResultContentBlock::Text(text.to_string()),
+                }
+            }
+            ResourceContents::BlobResourceContents { .. } => {
+                bail!("Blob resource content is not supported by Bedrock provider yet")
+            }
+        },
+        RawContent::Audio(..) => bail!("Audio is not not supported by Bedrock provider"),
     })
 }
 
@@ -89,6 +157,33 @@ pub fn to_bedrock_role(role: &Role) -> bedrock::ConversationRole {
         Role::User => bedrock::ConversationRole::User,
         Role::Assistant => bedrock::ConversationRole::Assistant,
     }
+}
+
+pub fn to_bedrock_image(data: &String, mime_type: &String) -> Result<bedrock::ImageBlock> {
+    // Extract format from MIME type
+    let format = match mime_type.as_str() {
+        "image/png" => bedrock::ImageFormat::Png,
+        "image/jpeg" | "image/jpg" => bedrock::ImageFormat::Jpeg,
+        "image/gif" => bedrock::ImageFormat::Gif,
+        "image/webp" => bedrock::ImageFormat::Webp,
+        _ => bail!(
+            "Unsupported image format: {}. Bedrock supports png, jpeg, gif, webp",
+            mime_type
+        ),
+    };
+
+    // Create image source with base64 data
+    let source = bedrock::ImageSource::Bytes(aws_smithy_types::Blob::new(
+        base64::prelude::BASE64_STANDARD
+            .decode(data)
+            .map_err(|e| anyhow!("Failed to decode base64 image data: {}", e))?,
+    ));
+
+    // Build the image block
+    Ok(bedrock::ImageBlock::builder()
+        .format(format)
+        .source(source)
+        .build()?)
 }
 
 pub fn to_bedrock_tool_config(tools: &[Tool]) -> Result<bedrock::ToolConfiguration> {
@@ -100,12 +195,25 @@ pub fn to_bedrock_tool_config(tools: &[Tool]) -> Result<bedrock::ToolConfigurati
 }
 
 pub fn to_bedrock_tool(tool: &Tool) -> Result<bedrock::Tool> {
+    let mut input_schema = tool.input_schema.as_ref().clone();
+
+    // If the schema doesn't have a "type" field, add it
+    // This is required by Bedrock
+    if !input_schema.contains_key("type") {
+        input_schema.insert("type".to_string(), Value::String("object".to_string()));
+    }
+
     Ok(bedrock::Tool::ToolSpec(
         bedrock::ToolSpecification::builder()
             .name(tool.name.to_string())
-            .description(tool.description.to_string())
+            .description(
+                tool.description
+                    .as_ref()
+                    .map(|d| d.to_string())
+                    .unwrap_or_default(),
+            )
             .input_schema(bedrock::ToolInputSchema::Json(to_bedrock_json(
-                &tool.input_schema,
+                &Value::Object(input_schema),
             )))
             .build()?,
     ))
@@ -138,7 +246,7 @@ pub fn to_bedrock_json(value: &Value) -> Document {
 fn to_bedrock_document(
     tool_use_id: &str,
     content: &ResourceContents,
-) -> Result<bedrock::DocumentBlock> {
+) -> Result<Option<bedrock::DocumentBlock>> {
     let (uri, text) = match content {
         ResourceContents::TextResourceContents { uri, text, .. } => (uri, text),
         ResourceContents::BlobResourceContents { .. } => {
@@ -151,13 +259,13 @@ fn to_bedrock_document(
         .and_then(|n| n.to_str())
         .unwrap_or(uri);
 
+    // Return None if the file type is not supported
     let (name, format) = match filename.split_once('.') {
         Some((name, "txt")) => (name, bedrock::DocumentFormat::Txt),
         Some((name, "csv")) => (name, bedrock::DocumentFormat::Csv),
         Some((name, "md")) => (name, bedrock::DocumentFormat::Md),
         Some((name, "html")) => (name, bedrock::DocumentFormat::Html),
-        Some((name, _)) => (name, bedrock::DocumentFormat::Txt),
-        _ => (filename, bedrock::DocumentFormat::Txt),
+        _ => return Ok(None), // Not a supported document type
     };
 
     // Since we can't use the full path (due to character limit and also Bedrock does not accept `/` etc.),
@@ -165,12 +273,14 @@ fn to_bedrock_document(
     // document names unique.
     let name = format!("{tool_use_id}-{name}");
 
-    bedrock::DocumentBlock::builder()
-        .format(format)
-        .name(name)
-        .source(bedrock::DocumentSource::Bytes(text.as_bytes().into()))
-        .build()
-        .map_err(|err| anyhow!("Failed to construct Bedrock document: {}", err))
+    Ok(Some(
+        bedrock::DocumentBlock::builder()
+            .format(format)
+            .name(name)
+            .source(bedrock::DocumentSource::Bytes(text.as_bytes().into()))
+            .build()
+            .map_err(|err| anyhow!("Failed to construct Bedrock document: {}", err))?,
+    ))
 }
 
 pub fn from_bedrock_message(message: &bedrock::Message) -> Result<Message> {
@@ -182,11 +292,7 @@ pub fn from_bedrock_message(message: &bedrock::Message) -> Result<Message> {
         .collect::<Result<Vec<_>>>()?;
     let created = Utc::now().timestamp();
 
-    Ok(Message {
-        role,
-        content,
-        created,
-    })
+    Ok(Message::new(role, created, content))
 }
 
 pub fn from_bedrock_content_block(block: &bedrock::ContentBlock) -> Result<MessageContent> {
@@ -194,23 +300,32 @@ pub fn from_bedrock_content_block(block: &bedrock::ContentBlock) -> Result<Messa
         bedrock::ContentBlock::Text(text) => MessageContent::text(text),
         bedrock::ContentBlock::ToolUse(tool_use) => MessageContent::tool_request(
             tool_use.tool_use_id.to_string(),
-            Ok(ToolCall::new(
-                tool_use.name.to_string(),
-                from_bedrock_json(&tool_use.input)?,
-            )),
+            Ok(CallToolRequestParam {
+                task: None,
+                name: tool_use.name.clone().into(),
+                arguments: Some(object(from_bedrock_json(&tool_use.input.clone())?)),
+            }),
         ),
         bedrock::ContentBlock::ToolResult(tool_res) => MessageContent::tool_response(
             tool_res.tool_use_id.to_string(),
             if tool_res.content.is_empty() {
-                Err(ToolError::ExecutionError(
-                    "Empty content for tool use from Bedrock".to_string(),
-                ))
+                Err(ErrorData {
+                    code: ErrorCode::INTERNAL_ERROR,
+                    message: Cow::from("Empty content for tool use from Bedrock".to_string()),
+                    data: None,
+                })
             } else {
                 tool_res
                     .content
                     .iter()
                     .map(from_bedrock_tool_result_content_block)
                     .collect::<ToolResult<Vec<_>>>()
+                    .map(|content| rmcp::model::CallToolResult {
+                        content,
+                        structured_content: None,
+                        is_error: Some(false),
+                        meta: None,
+                    })
             },
         ),
         _ => bail!("Unsupported content block type from Bedrock"),
@@ -223,9 +338,11 @@ pub fn from_bedrock_tool_result_content_block(
     Ok(match content {
         bedrock::ToolResultContentBlock::Text(text) => Content::text(text.to_string()),
         _ => {
-            return Err(ToolError::ExecutionError(
-                "Unsupported tool result from Bedrock".to_string(),
-            ))
+            return Err(ErrorData {
+                code: ErrorCode::INTERNAL_ERROR,
+                message: Cow::from("Unsupported tool result from Bedrock".to_string()),
+                data: None,
+            })
         }
     })
 }
@@ -239,11 +356,11 @@ pub fn from_bedrock_role(role: &bedrock::ConversationRole) -> Result<Role> {
 }
 
 pub fn from_bedrock_usage(usage: &bedrock::TokenUsage) -> Usage {
-    Usage {
-        input_tokens: Some(usage.input_tokens),
-        output_tokens: Some(usage.output_tokens),
-        total_tokens: Some(usage.total_tokens),
-    }
+    Usage::new(
+        Some(usage.input_tokens),
+        Some(usage.output_tokens),
+        Some(usage.total_tokens),
+    )
 }
 
 pub fn from_bedrock_json(document: &Document) -> Result<Value> {
@@ -267,4 +384,99 @@ pub fn from_bedrock_json(document: &Document) -> Result<Value> {
                 .collect::<Result<_>>()?,
         ),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use anyhow::Result;
+    use rmcp::model::{AnnotateAble, RawImageContent};
+
+    // Base64 encoded 1x1 PNG image for testing
+    const TEST_IMAGE_BASE64: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8/5+hHgAHggJ/PchI7wAAAABJRU5ErkJggg==";
+
+    #[test]
+    fn test_to_bedrock_image_supported_formats() -> Result<()> {
+        let supported_formats = [
+            "image/png",
+            "image/jpeg",
+            "image/jpg",
+            "image/gif",
+            "image/webp",
+        ];
+
+        for mime_type in supported_formats {
+            let image = RawImageContent {
+                data: TEST_IMAGE_BASE64.to_string(),
+                mime_type: mime_type.to_string(),
+                meta: None,
+            }
+            .no_annotation();
+
+            let result = to_bedrock_image(&image.data, &image.mime_type);
+            assert!(result.is_ok(), "Failed to convert {} format", mime_type);
+        }
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_to_bedrock_image_unsupported_format() {
+        let image = RawImageContent {
+            data: TEST_IMAGE_BASE64.to_string(),
+            mime_type: "image/bmp".to_string(),
+            meta: None,
+        }
+        .no_annotation();
+
+        let result = to_bedrock_image(&image.data, &image.mime_type);
+        assert!(result.is_err());
+        let error_msg = result.unwrap_err().to_string();
+        assert!(error_msg.contains("Unsupported image format: image/bmp"));
+        assert!(error_msg.contains("Bedrock supports png, jpeg, gif, webp"));
+    }
+
+    #[test]
+    fn test_to_bedrock_image_invalid_base64() {
+        let image = RawImageContent {
+            data: "invalid_base64_data!!!".to_string(),
+            mime_type: "image/png".to_string(),
+            meta: None,
+        }
+        .no_annotation();
+
+        let result = to_bedrock_image(&image.data, &image.mime_type);
+        assert!(result.is_err());
+        let error_msg = result.unwrap_err().to_string();
+        assert!(error_msg.contains("Failed to decode base64 image data"));
+    }
+
+    #[test]
+    fn test_to_bedrock_message_content_image() -> Result<()> {
+        let image = RawImageContent {
+            data: TEST_IMAGE_BASE64.to_string(),
+            mime_type: "image/png".to_string(),
+            meta: None,
+        }
+        .no_annotation();
+
+        let message_content = MessageContent::Image(image);
+        let result = to_bedrock_message_content(&message_content)?;
+
+        // Verify we get an Image content block
+        assert!(matches!(result, bedrock::ContentBlock::Image(_)));
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_to_bedrock_tool_result_content_block_image() -> Result<()> {
+        let content = Content::image(TEST_IMAGE_BASE64.to_string(), "image/png".to_string());
+        let result = to_bedrock_tool_result_content_block("test_id", content)?;
+
+        // Verify the wrapper correctly converts Content::Image to ToolResultContentBlock::Image
+        assert!(matches!(result, bedrock::ToolResultContentBlock::Image(_)));
+
+        Ok(())
+    }
 }
