@@ -1,10 +1,11 @@
 mod builder;
 mod completion;
+mod editor;
 mod elicitation;
 mod export;
 mod input;
 mod output;
-mod prompt;
+pub mod streaming_buffer;
 mod task_execution_display;
 mod thinking;
 
@@ -21,6 +22,7 @@ pub use self::export::message_to_markdown;
 pub use builder::{build_session, SessionBuilderConfig};
 use console::Color;
 use goose::agents::AgentEvent;
+use goose::agents::SUBAGENT_TOOL_REQUEST_TYPE;
 use goose::permission::permission_confirmation::PrincipalType;
 use goose::permission::Permission;
 use goose::permission::PermissionConfirmation;
@@ -43,7 +45,8 @@ use goose::conversation::message::{ActionRequiredData, Message, MessageContent};
 use rustyline::EditMode;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::io::IsTerminal;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
@@ -158,18 +161,26 @@ pub struct CliSession {
     completion_cache: Arc<std::sync::RwLock<CompletionCache>>,
     debug: bool,
     run_mode: RunMode,
-    scheduled_job_id: Option<String>, // ID of the scheduled job that triggered this session
+    scheduled_job_id: Option<String>,
     max_turns: Option<u32>,
     edit_mode: Option<EditMode>,
     retry_config: Option<RetryConfig>,
     output_format: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HintStatus {
+    Default,
+    Interrupted,
+    MaybeExit,
+}
+
 // Cache structure for completion data
-struct CompletionCache {
-    prompts: HashMap<String, Vec<String>>,
-    prompt_info: HashMap<String, output::PromptInfo>,
-    last_updated: Instant,
+pub struct CompletionCache {
+    pub prompts: HashMap<String, Vec<String>>,
+    pub prompt_info: HashMap<String, output::PromptInfo>,
+    pub last_updated: Instant,
+    pub hint_status: HintStatus,
 }
 
 impl CompletionCache {
@@ -178,6 +189,7 @@ impl CompletionCache {
             prompts: HashMap::new(),
             prompt_info: HashMap::new(),
             last_updated: Instant::now(),
+            hint_status: HintStatus::Default,
         }
     }
 }
@@ -187,21 +199,24 @@ pub enum PlannerResponseType {
     ClarifyingQuestions,
 }
 
-/// Decide if the planner's reponse is a plan or a clarifying question
+/// Decide if the planner's response is a plan or a clarifying question
 ///
 /// This function is called after the planner has generated a response
 /// to the user's message. The response is either a plan or a clarifying
 /// question.
 pub async fn classify_planner_response(
+    session_id: &str,
     message_text: String,
     provider: Arc<dyn Provider>,
 ) -> Result<PlannerResponseType> {
     let prompt = format!("The text below is the output from an AI model which can either provide a plan or list of clarifying questions. Based on the text below, decide if the output is a \"plan\" or \"clarifying questions\".\n---\n{message_text}");
 
-    // Generate the description
     let message = Message::user().with_text(&prompt);
+    let model_config = provider.get_model_config();
     let (result, _usage) = provider
         .complete(
+            &model_config,
+            session_id,
             "Reply only with the classification label: \"plan\" or \"clarifying questions\"",
             &[message],
             &[],
@@ -275,9 +290,14 @@ impl CliSession {
         }
 
         let cmd = parts.remove(0).to_string();
+        let name = std::path::Path::new(&cmd)
+            .file_name()
+            .and_then(|f| f.to_str())
+            .unwrap_or("unnamed")
+            .to_string();
 
         Ok(ExtensionConfig::Stdio {
-            name: String::new(),
+            name,
             cmd,
             args: parts.iter().map(|s| s.to_string()).collect(),
             envs: Envs::new(envs),
@@ -289,15 +309,36 @@ impl CliSession {
         })
     }
 
-    pub fn parse_streamable_http_extension(extension_url: &str) -> ExtensionConfig {
+    pub fn parse_streamable_http_extension(extension_url: &str, timeout: u64) -> ExtensionConfig {
+        let name = url::Url::parse(extension_url)
+            .ok()
+            .map(|u| {
+                let mut s = String::new();
+                if let Some(host) = u.host_str() {
+                    s.push_str(host);
+                }
+                if let Some(port) = u.port() {
+                    s.push('_');
+                    s.push_str(&port.to_string());
+                }
+                let path = u.path().trim_matches('/');
+                if !path.is_empty() {
+                    s.push('_');
+                    s.push_str(path);
+                }
+                s
+            })
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "unnamed".to_string());
+
         ExtensionConfig::StreamableHttp {
-            name: String::new(),
+            name,
             uri: extension_url.to_string(),
             envs: Envs::new(HashMap::new()),
             env_keys: Vec::new(),
             headers: HashMap::new(),
             description: goose::config::DEFAULT_EXTENSION_DESCRIPTION.to_string(),
-            timeout: Some(goose::config::DEFAULT_EXTENSION_TIMEOUT),
+            timeout: Some(timeout),
             bundled: None,
             available_tools: Vec::new(),
         }
@@ -312,8 +353,9 @@ impl CliSession {
                 if PLATFORM_EXTENSIONS.contains_key(extension_name) {
                     ExtensionConfig::Platform {
                         name: extension_name.to_string(),
-                        bundled: None,
                         description: extension_name.to_string(),
+                        display_name: None,
+                        bundled: None,
                         available_tools: Vec::new(),
                     }
                 } else {
@@ -333,15 +375,10 @@ impl CliSession {
     async fn add_and_persist_extensions(&mut self, configs: Vec<ExtensionConfig>) -> Result<()> {
         for config in configs {
             self.agent
-                .add_extension(config)
+                .add_extension(config, &self.session_id)
                 .await
                 .map_err(|e| anyhow::anyhow!("Failed to start extension: {}", e))?;
         }
-
-        self.agent
-            .persist_extension_state(&self.session_id)
-            .await
-            .map_err(|e| anyhow::anyhow!("Failed to save extension state: {}", e))?;
 
         self.invalidate_completion_cache().await;
 
@@ -354,7 +391,10 @@ impl CliSession {
     }
 
     pub async fn add_streamable_http_extension(&mut self, extension_url: String) -> Result<()> {
-        let config = Self::parse_streamable_http_extension(&extension_url);
+        let config = Self::parse_streamable_http_extension(
+            &extension_url,
+            goose::config::DEFAULT_EXTENSION_TIMEOUT,
+        );
         self.add_and_persist_extensions(vec![config]).await
     }
 
@@ -367,7 +407,7 @@ impl CliSession {
         &mut self,
         extension: Option<String>,
     ) -> Result<HashMap<String, Vec<String>>> {
-        let prompts = self.agent.list_extension_prompts().await;
+        let prompts = self.agent.list_extension_prompts(&self.session_id).await;
 
         // Early validation if filtering by extension
         if let Some(filter) = &extension {
@@ -388,7 +428,7 @@ impl CliSession {
     }
 
     pub async fn get_prompt_info(&mut self, name: &str) -> Result<Option<output::PromptInfo>> {
-        let prompts = self.agent.list_extension_prompts().await;
+        let prompts = self.agent.list_extension_prompts(&self.session_id).await;
 
         // Find which extension has this prompt
         for (extension, prompt_list) in prompts {
@@ -406,7 +446,11 @@ impl CliSession {
     }
 
     pub async fn get_prompt(&mut self, name: &str, arguments: Value) -> Result<Vec<PromptMessage>> {
-        Ok(self.agent.get_prompt(name, arguments).await?.messages)
+        Ok(self
+            .agent
+            .get_prompt(&self.session_id, name, arguments)
+            .await?
+            .messages)
     }
 
     /// Process a single message and get the response
@@ -435,11 +479,23 @@ impl CliSession {
         let history_manager = HistoryManager::new();
         history_manager.load(&mut editor);
 
-        output::display_greeting();
         loop {
             self.display_context_usage().await?;
 
-            let input = input::get_input(&mut editor)?;
+            let conversation_strings: Vec<String> = self
+                .messages
+                .iter()
+                .map(|msg| {
+                    let role = match msg.role {
+                        rmcp::model::Role::User => "User",
+                        rmcp::model::Role::Assistant => "Assistant",
+                    };
+                    format!("## {}: {}", role, msg.as_concat_text())
+                })
+                .collect();
+
+            output::run_status_hook("waiting");
+            let input = input::get_input(&mut editor, Some(&conversation_strings))?;
             if matches!(input, InputResult::Exit) {
                 break;
             }
@@ -448,8 +504,9 @@ impl CliSession {
         }
 
         println!(
-            "Closing session. Session ID: {}",
-            console::style(&self.session_id).cyan()
+            "\n  {} {}",
+            console::style("●").red(),
+            console::style(format!("session closed · {}", &self.session_id)).dim()
         );
 
         Ok(())
@@ -573,6 +630,7 @@ impl CliSession {
 
                 let _provider = self.agent.provider().await?;
 
+                output::run_status_hook("thinking");
                 output::show_thinking();
                 let start_time = Instant::now();
                 self.process_agent_response(true, CancellationToken::default())
@@ -581,10 +639,7 @@ impl CliSession {
 
                 let elapsed = start_time.elapsed();
                 let elapsed_str = format_elapsed_time(elapsed);
-                println!(
-                    "\n{}",
-                    console::style(format!("⏱️  Elapsed time: {}", elapsed_str)).dim()
-                );
+                println!("{}", console::style(format!("  ⏱ {}", elapsed_str)).dim());
             }
             RunMode::Plan => {
                 let mut plan_messages = self.messages.clone();
@@ -728,7 +783,10 @@ impl CliSession {
         println!("{}", console::style("Generating Recipe").green());
 
         output::show_thinking();
-        let recipe = self.agent.create_recipe(self.messages.clone()).await;
+        let recipe = self
+            .agent
+            .create_recipe(&self.session_id, self.messages.clone())
+            .await;
         output::hide_thinking();
 
         match recipe {
@@ -782,16 +840,26 @@ impl CliSession {
         plan_messages: Conversation,
         reasoner: Arc<dyn Provider>,
     ) -> Result<(), anyhow::Error> {
-        let plan_prompt = self.agent.get_plan_prompt().await?;
+        let plan_prompt = self.agent.get_plan_prompt(&self.session_id).await?;
         output::show_thinking();
+        let model_config = reasoner.get_model_config();
         let (plan_response, _usage) = reasoner
-            .complete(&plan_prompt, plan_messages.messages(), &[])
+            .complete(
+                &model_config,
+                &self.session_id,
+                &plan_prompt,
+                plan_messages.messages(),
+                &[],
+            )
             .await?;
         output::render_message(&plan_response, self.debug);
         output::hide_thinking();
-        let planner_response_type =
-            classify_planner_response(plan_response.as_concat_text(), self.agent.provider().await?)
-                .await?;
+        let planner_response_type = classify_planner_response(
+            &self.session_id,
+            plan_response.as_concat_text(),
+            self.agent.provider().await?,
+        )
+        .await?;
 
         match planner_response_type {
             PlannerResponseType::Plan => {
@@ -898,6 +966,9 @@ impl CliSession {
 
         let mut progress_bars = output::McpSpinners::new();
         let cancel_token_clone = cancel_token.clone();
+        let mut markdown_buffer = streaming_buffer::MarkdownBuffer::new();
+        let mut prompted_credits_urls: HashSet<String> = HashSet::new();
+        let mut thinking_header_shown = false;
 
         use futures::StreamExt;
         loop {
@@ -910,6 +981,10 @@ impl CliSession {
 
                                 if permission == Permission::Cancel {
                                     output::render_text("Tool call cancelled. Returning to chat...", Some(Color::Yellow), true);
+                                    self.agent.handle_confirmation(id.clone(), PermissionConfirmation {
+                                        principal_type: PrincipalType::Tool,
+                                        permission: Permission::DenyOnce,
+                                    }).await;
                                     let mut response_message = Message::user();
                                     response_message.content.push(MessageContent::tool_response(
                                         id,
@@ -970,7 +1045,12 @@ impl CliSession {
                                 if is_stream_json_mode {
                                     emit_stream_event(&StreamEvent::Message { message: message.clone() });
                                 } else if !is_json_mode {
-                                    output::render_message(&message, self.debug);
+                                    output::render_message_streaming(&message, &mut markdown_buffer, &mut thinking_header_shown, self.debug);
+                                    maybe_open_credits_top_up_url(
+                                        &message,
+                                        interactive,
+                                        &mut prompted_credits_urls,
+                                    );
                                 }
                             }
                         }
@@ -1024,6 +1104,10 @@ impl CliSession {
             }
         }
 
+        if !is_json_mode && !is_stream_json_mode {
+            output::flush_markdown_buffer_current_theme(&mut markdown_buffer);
+        }
+
         if is_json_mode {
             let metadata = match self
                 .agent
@@ -1064,7 +1148,11 @@ impl CliSession {
     }
 
     async fn handle_interrupted_messages(&mut self, interrupt: bool) -> Result<()> {
-        // First, get any tool requests from the last message if it exists
+        if interrupt {
+            let mut cache = self.completion_cache.write().unwrap();
+            cache.hint_status = HintStatus::Interrupted;
+        }
+
         let tool_requests = self
             .messages
             .last()
@@ -1082,19 +1170,10 @@ impl CliSession {
                     .collect()
             });
 
+        let interrupt_prompt = "Yes — what would you like me to do?";
+
         if !tool_requests.is_empty() {
-            // Interrupted during a tool request
-            // Create tool responses for all interrupted tool requests
             let mut response_message = Message::user();
-            let last_tool_name = tool_requests
-                .last()
-                .and_then(|(_, tool_call)| {
-                    tool_call
-                        .as_ref()
-                        .ok()
-                        .map(|tool| tool.name.to_string().clone())
-                })
-                .unwrap_or_else(|| "tool".to_string());
 
             let notification = if interrupt {
                 "Interrupted by the user to make a correction".to_string()
@@ -1111,38 +1190,30 @@ impl CliSession {
                     }),
                 ));
             }
-            // TODO(Douwe): update also db
             self.push_message(response_message);
-            let prompt = format!(
-                "The existing call to {} was interrupted. How would you like to proceed?",
-                last_tool_name
+            self.push_message(Message::assistant().with_text(interrupt_prompt));
+            output::render_message(
+                &Message::assistant().with_text(interrupt_prompt),
+                self.debug,
             );
-            self.push_message(Message::assistant().with_text(&prompt));
-            output::render_message(&Message::assistant().with_text(&prompt), self.debug);
-        } else {
-            // An interruption occurred outside of a tool request-response.
-            if let Some(last_msg) = self.messages.last() {
-                if last_msg.role == rmcp::model::Role::User {
-                    match last_msg.content.first() {
-                        Some(MessageContent::ToolResponse(_)) => {
-                            // Interruption occurred after a tool had completed but not assistant reply
-                            let prompt = "The tool calling loop was interrupted. How would you like to proceed?";
-                            self.push_message(Message::assistant().with_text(prompt));
-                            output::render_message(
-                                &Message::assistant().with_text(prompt),
-                                self.debug,
-                            );
-                        }
-                        Some(_) => {
-                            // A real users message
-                            self.messages.pop();
-                            let prompt = "Interrupted before the model replied and removed the last message.";
-                            output::render_message(
-                                &Message::assistant().with_text(prompt),
-                                self.debug,
-                            );
-                        }
-                        None => panic!("No content in last message"),
+        } else if let Some(last_msg) = self.messages.last() {
+            if last_msg.role == rmcp::model::Role::User {
+                match last_msg.content.first() {
+                    Some(MessageContent::ToolResponse(_)) => {
+                        self.push_message(Message::assistant().with_text(interrupt_prompt));
+                        output::render_message(
+                            &Message::assistant().with_text(interrupt_prompt),
+                            self.debug,
+                        );
+                    }
+                    Some(_) => {
+                        self.messages.pop();
+                        let assistant_msg = Message::assistant().with_text(interrupt_prompt);
+                        self.push_message(assistant_msg.clone());
+                        output::render_message(&assistant_msg, self.debug);
+                    }
+                    None => {
+                        // Empty message content — nothing to do, just continue gracefully
                     }
                 }
             }
@@ -1154,7 +1225,7 @@ impl CliSession {
     /// This should be called before the interactive session starts
     pub async fn update_completion_cache(&mut self) -> Result<()> {
         // Get fresh data
-        let prompts = self.agent.list_extension_prompts().await;
+        let prompts = self.agent.list_extension_prompts(&self.session_id).await;
 
         // Update the cache with write lock
         let mut cache = self.completion_cache.write().unwrap();
@@ -1201,11 +1272,10 @@ impl CliSession {
             return;
         }
 
-        // Print session restored message
         println!(
-            "\n{} {} messages loaded into context.",
-            console::style("Session restored:").green().bold(),
-            console::style(self.messages.len()).green()
+            "\n  {} {}",
+            console::style("↻").cyan(),
+            console::style(format!("{} messages restored", self.messages.len())).dim()
         );
 
         // Render each message
@@ -1213,11 +1283,7 @@ impl CliSession {
             output::render_message(message, self.debug);
         }
 
-        // Add a visual separator after restored messages
-        println!(
-            "\n{}\n",
-            console::style("──────── New Messages ────────").dim()
-        );
+        println!();
     }
 
     pub async fn get_session(&self) -> Result<goose::session::Session> {
@@ -1396,6 +1462,37 @@ impl CliSession {
     }
 }
 
+fn maybe_open_credits_top_up_url(
+    message: &Message,
+    interactive: bool,
+    prompted_credits_urls: &mut HashSet<String>,
+) {
+    if !interactive || !std::io::stdout().is_terminal() {
+        return;
+    }
+
+    let Some(url) = output::get_credits_top_up_url(message) else {
+        return;
+    };
+
+    if !prompted_credits_urls.insert(url.clone()) {
+        return;
+    }
+
+    let should_open = cliclack::confirm("Open the top-up URL in your browser?")
+        .initial_value(false)
+        .interact()
+        .unwrap_or(false);
+
+    if should_open && webbrowser::open(&url).is_err() {
+        output::render_text(
+            "Could not open browser automatically. Visit the URL above.",
+            Some(Color::Yellow),
+            true,
+        );
+    }
+}
+
 fn emit_stream_event(event: &StreamEvent) {
     if let Ok(json) = serde_json::to_string(event) {
         println!("{}", json);
@@ -1493,6 +1590,49 @@ fn handle_mcp_notification(
 ) {
     match notification {
         ServerNotification::LoggingMessageNotification(log_notif) => {
+            if let Some(obj) = log_notif.params.data.as_object() {
+                if obj.get("type").and_then(|v| v.as_str()) == Some(SUBAGENT_TOOL_REQUEST_TYPE) {
+                    if let (Some(subagent_id), Some(tool_call)) = (
+                        obj.get("subagent_id").and_then(|v| v.as_str()),
+                        obj.get("tool_call").and_then(|v| v.as_object()),
+                    ) {
+                        let tool_name = tool_call
+                            .get("name")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("unknown");
+                        let arguments = tool_call
+                            .get("arguments")
+                            .and_then(|v| v.as_object())
+                            .cloned();
+
+                        if interactive {
+                            let _ = progress_bars.hide();
+                        }
+                        if is_stream_json_mode {
+                            emit_stream_event(&StreamEvent::Notification {
+                                extension_id: extension_id.to_string(),
+                                data: NotificationData::Log {
+                                    message: output::format_subagent_tool_call_message(
+                                        subagent_id,
+                                        tool_name,
+                                    ),
+                                },
+                            });
+                            return;
+                        }
+                        if !is_json_mode {
+                            output::render_subagent_tool_call(
+                                subagent_id,
+                                tool_name,
+                                arguments.as_ref(),
+                                debug,
+                            );
+                            return;
+                        }
+                    }
+                }
+            }
+
             let (formatted, subagent_id, notif_type) =
                 format_logging_notification(&log_notif.params.data, debug);
 
@@ -1564,7 +1704,7 @@ fn format_logging_notification(
                         let min_priority = config
                             .get_param::<f32>("GOOSE_CLI_MIN_PRIORITY")
                             .ok()
-                            .unwrap_or(0.5);
+                            .unwrap_or(output::DEFAULT_MIN_PRIORITY);
 
                         if min_priority > 0.1 && !debug {
                             if let Some(response_content) = msg.strip_prefix("Responded: ") {
@@ -1624,11 +1764,19 @@ fn display_log_notification(
                 std::io::stdout().flush().unwrap();
             }
         } else if ntype == "shell_output" {
-            if interactive {
-                let _ = progress_bars.hide();
-            }
-            if !is_json_mode {
-                println!("{}", formatted_message);
+            let config = Config::global();
+            let min_priority = config
+                .get_param::<f32>("GOOSE_CLI_MIN_PRIORITY")
+                .ok()
+                .unwrap_or(output::DEFAULT_MIN_PRIORITY);
+
+            if min_priority < 0.1 {
+                if interactive {
+                    let _ = progress_bars.hide();
+                }
+                if !is_json_mode {
+                    println!("{}", formatted_message);
+                }
             }
         }
     } else if output::is_showing_thinking() {
@@ -1644,7 +1792,7 @@ fn log_tool_metrics(message: &Message, messages: &Conversation) {
         if let MessageContent::ToolRequest(tool_request) = content {
             if let Ok(tool_call) = &tool_request.tool_call {
                 tracing::info!(
-                    counter.goose.tool_calls = 1,
+                    monotonic_counter.goose.tool_calls = 1,
                     tool_name = %tool_call.name,
                     "Tool call started"
                 );
@@ -1675,7 +1823,7 @@ fn log_tool_metrics(message: &Message, messages: &Conversation) {
                 "error"
             };
             tracing::info!(
-                counter.goose.tool_completions = 1,
+                monotonic_counter.goose.tool_completions = 1,
                 tool_name = %tool_name,
                 result = %result_status,
                 "Tool call completed"
@@ -1724,7 +1872,7 @@ async fn get_reasoner() -> Result<Arc<dyn Provider>, anyhow::Error> {
 
     let config = Config::global();
 
-    // Try planner-specific provider first, fallback to default provider
+    // Try planner-specific provider first, fall back to default provider
     let provider = if let Ok(provider) = config.get_param::<String>("GOOSE_PLANNER_PROVIDER") {
         provider
     } else {
@@ -1734,7 +1882,7 @@ async fn get_reasoner() -> Result<Arc<dyn Provider>, anyhow::Error> {
             .expect("No provider configured. Run 'goose configure' first")
     };
 
-    // Try planner-specific model first, fallback to default model
+    // Try planner-specific model first, fall back to default model
     let model = if let Ok(model) = config.get_param::<String>("GOOSE_PLANNER_MODEL") {
         model
     } else {
@@ -1745,8 +1893,9 @@ async fn get_reasoner() -> Result<Arc<dyn Provider>, anyhow::Error> {
     };
 
     let model_config =
-        ModelConfig::new_with_context_env(model, Some("GOOSE_PLANNER_CONTEXT_LIMIT"))?;
-    let reasoner = create(&provider, model_config).await?;
+        ModelConfig::new_with_context_env(model, &provider, Some("GOOSE_PLANNER_CONTEXT_LIMIT"))?;
+    let extensions = goose::config::extensions::get_enabled_extensions_with_config(config);
+    let reasoner = create(&provider, model_config, extensions).await?;
 
     Ok(reasoner)
 }
@@ -1767,7 +1916,10 @@ fn format_elapsed_time(duration: std::time::Duration) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use goose::agents::extension::Envs;
+    use goose::config::ExtensionConfig;
     use std::time::Duration;
+    use test_case::test_case;
 
     #[test]
     fn test_format_elapsed_time_under_60_seconds() {
@@ -1833,5 +1985,96 @@ mod tests {
         // 60.5 seconds should still show as 1m 00s (not 1m 00.5s)
         let duration = Duration::from_millis(60500);
         assert_eq!(format_elapsed_time(duration), "1m 00s");
+    }
+
+    #[test_case(
+        "/usr/bin/my-server",
+        ExtensionConfig::Stdio {
+            name: "my-server".into(),
+            cmd: "/usr/bin/my-server".into(),
+            args: vec![],
+            envs: Envs::default(),
+            env_keys: vec![],
+            description: goose::config::DEFAULT_EXTENSION_DESCRIPTION.to_string(),
+            timeout: Some(goose::config::DEFAULT_EXTENSION_TIMEOUT),
+            bundled: None,
+            available_tools: vec![],
+        }
+        ; "name_from_cmd_basename"
+    )]
+    #[test_case(
+        "MY_SECRET=s3cret npx -y @modelcontextprotocol/server-everything",
+        ExtensionConfig::Stdio {
+            name: "npx".into(),
+            cmd: "npx".into(),
+            args: vec!["-y".into(), "@modelcontextprotocol/server-everything".into()],
+            envs: Envs::new([("MY_SECRET".into(), "s3cret".into())].into()),
+            env_keys: vec![],
+            description: goose::config::DEFAULT_EXTENSION_DESCRIPTION.to_string(),
+            timeout: Some(goose::config::DEFAULT_EXTENSION_TIMEOUT),
+            bundled: None,
+            available_tools: vec![],
+        }
+        ; "env_prefix_name_from_cmd"
+    )]
+    fn test_parse_stdio_extension(input: &str, expected: ExtensionConfig) {
+        assert_eq!(CliSession::parse_stdio_extension(input).unwrap(), expected);
+    }
+
+    #[test]
+    fn test_parse_stdio_extension_no_command() {
+        assert!(CliSession::parse_stdio_extension("").is_err());
+    }
+
+    #[test_case(
+        "https://mcp.kiwi.com", 300,
+        ExtensionConfig::StreamableHttp {
+            name: "mcp.kiwi.com".into(),
+            uri: "https://mcp.kiwi.com".into(),
+            envs: Envs::default(),
+            env_keys: vec![],
+            headers: HashMap::new(),
+            description: goose::config::DEFAULT_EXTENSION_DESCRIPTION.to_string(),
+            timeout: Some(300),
+            bundled: None,
+            available_tools: vec![],
+        }
+        ; "name_from_host"
+    )]
+    #[test_case(
+        "http://localhost:8080/api", 300,
+        ExtensionConfig::StreamableHttp {
+            name: "localhost_8080_api".into(),
+            uri: "http://localhost:8080/api".into(),
+            envs: Envs::default(),
+            env_keys: vec![],
+            headers: HashMap::new(),
+            description: goose::config::DEFAULT_EXTENSION_DESCRIPTION.to_string(),
+            timeout: Some(300),
+            bundled: None,
+            available_tools: vec![],
+        }
+        ; "port_and_path"
+    )]
+    #[test_case(
+        "http://localhost:9090/other", 300,
+        ExtensionConfig::StreamableHttp {
+            name: "localhost_9090_other".into(),
+            uri: "http://localhost:9090/other".into(),
+            envs: Envs::default(),
+            env_keys: vec![],
+            headers: HashMap::new(),
+            description: goose::config::DEFAULT_EXTENSION_DESCRIPTION.to_string(),
+            timeout: Some(300),
+            bundled: None,
+            available_tools: vec![],
+        }
+        ; "different_port_and_path"
+    )]
+    fn test_parse_streamable_http_extension(url: &str, timeout: u64, expected: ExtensionConfig) {
+        assert_eq!(
+            CliSession::parse_streamable_http_extension(url, timeout),
+            expected
+        );
     }
 }

@@ -11,23 +11,20 @@ pub static APP_STRATEGY: Lazy<AppStrategyArgs> = Lazy::new(|| AppStrategyArgs {
 
 pub mod autovisualiser;
 pub mod computercontroller;
-pub mod developer;
 pub mod mcp_server_runner;
 mod memory;
+#[cfg(target_os = "macos")]
+pub mod peekaboo;
+pub mod subprocess;
 pub mod tutorial;
 
 pub use autovisualiser::AutoVisualiserRouter;
 pub use computercontroller::ComputerControllerServer;
-pub use developer::rmcp_developer::DeveloperServer;
 pub use memory::MemoryServer;
 pub use tutorial::TutorialServer;
 
+/// Type definition for a function that spawns and serves a builtin extension server
 pub type SpawnServerFn = fn(tokio::io::DuplexStream, tokio::io::DuplexStream);
-
-pub struct BuiltinDef {
-    pub name: &'static str,
-    pub spawn_server: SpawnServerFn,
-}
 
 fn spawn_and_serve<S>(
     name: &'static str,
@@ -51,19 +48,12 @@ macro_rules! builtin {
         fn spawn(r: tokio::io::DuplexStream, w: tokio::io::DuplexStream) {
             spawn_and_serve(stringify!($name), <$server_ty>::new(), (r, w));
         }
-        (
-            stringify!($name),
-            BuiltinDef {
-                name: stringify!($name),
-                spawn_server: spawn,
-            },
-        )
+        (stringify!($name), spawn as SpawnServerFn)
     }};
 }
 
-pub static BUILTIN_EXTENSIONS: Lazy<HashMap<&'static str, BuiltinDef>> = Lazy::new(|| {
+pub static BUILTIN_EXTENSIONS: Lazy<HashMap<&'static str, SpawnServerFn>> = Lazy::new(|| {
     HashMap::from([
-        builtin!(developer, DeveloperServer),
         builtin!(autovisualiser, AutoVisualiserRouter),
         builtin!(computercontroller, ComputerControllerServer),
         builtin!(memory, MemoryServer),

@@ -1,6 +1,6 @@
-/// Build canonical models from OpenRouter API
+/// Build canonical models from models.dev API
 ///
-/// This script fetches models from OpenRouter and converts them to canonical format.
+/// This script fetches models from models.dev and converts them to canonical format.
 /// By default, it also checks which models from top providers are properly mapped.
 ///
 /// Usage:
@@ -10,7 +10,7 @@
 use anyhow::{Context, Result};
 use clap::Parser;
 use goose::providers::canonical::{
-    canonical_name, CanonicalModel, CanonicalModelRegistry, Pricing,
+    canonical_name, CanonicalModel, CanonicalModelRegistry, Limit, Modalities, Modality, Pricing,
 };
 use goose::providers::{canonical::ModelMapping, create_with_named_model};
 use serde::{Deserialize, Serialize};
@@ -18,19 +18,36 @@ use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::PathBuf;
 
-const OPENROUTER_API_URL: &str = "https://openrouter.ai/api/v1/models";
-const ALLOWED_PROVIDERS: &[&str] = &[
-    "anthropic",
-    "google",
-    "openai",
-    "meta-llama",
-    "mistralai",
-    "x-ai",
-    "deepseek",
-    "cohere",
-    "ai21",
-    "qwen",
-];
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct ProviderMetadata {
+    pub id: String,
+    pub display_name: String,
+    pub npm: Option<String>,
+    pub api: Option<String>,
+    pub doc: Option<String>,
+    pub env: Vec<String>,
+    pub model_count: usize,
+}
+
+const MODELS_DEV_API_URL: &str = "https://models.dev/api.json";
+const DEFAULT_CONTEXT_LIMIT: usize = 128_000;
+const SEPARATOR: &str =
+    "================================================================================";
+const SUBSEPARATOR: &str =
+    "--------------------------------------------------------------------------------";
+
+fn is_compatible_provider(npm: &str) -> bool {
+    npm.contains("openai") || npm.contains("anthropic") || npm.contains("ollama")
+}
+
+fn normalize_provider_name(provider: &str) -> &str {
+    match provider {
+        "llama" => "meta-llama",
+        "xai" => "x-ai",
+        "mistral" => "mistralai",
+        _ => provider,
+    }
+}
 
 #[derive(Parser, Debug)]
 #[command(author, version, about, long_about = None)]
@@ -51,27 +68,16 @@ struct MappingEntry {
     provider: String,
     model: String,
     canonical: String,
+    recommended: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct MappingReport {
-    /// Timestamp of this report
     timestamp: String,
-
-    /// Models that are NOT mapped to canonical models
     unmapped_models: Vec<ProviderModelPair>,
-
-    /// All mappings: (provider, model) -> canonical model
-    /// Stored per provider for backward compatibility
     all_mappings: BTreeMap<String, Vec<ModelMapping>>,
-
-    /// Flat list of all mappings for easier comparison (lock file format)
     mapped_models: Vec<MappingEntry>,
-
-    /// Total models checked per provider
     model_counts: BTreeMap<String, usize>,
-
-    /// Canonical models referenced
     canonical_models_used: BTreeSet<String>,
 }
 
@@ -92,14 +98,18 @@ impl MappingReport {
         provider_name: &str,
         fetched_models: Vec<String>,
         mappings: Vec<ModelMapping>,
+        recommended_models: Vec<String>,
     ) {
-        let mapping_map: HashMap<String, String> = mappings
+        let mapping_map: HashMap<&str, &str> = mappings
             .iter()
-            .map(|m| (m.provider_model.clone(), m.canonical_model.clone()))
+            .map(|m| (m.provider_model.as_str(), m.canonical_model.as_str()))
             .collect();
 
+        let recommended_set: std::collections::HashSet<&str> =
+            recommended_models.iter().map(|s| s.as_str()).collect();
+
         for model in &fetched_models {
-            if !mapping_map.contains_key(model) {
+            if !mapping_map.contains_key(model.as_str()) {
                 self.unmapped_models.push(ProviderModelPair {
                     provider: provider_name.to_string(),
                     model: model.clone(),
@@ -107,12 +117,14 @@ impl MappingReport {
             }
         }
 
-        for (model, canonical) in &mapping_map {
-            self.canonical_models_used.insert(canonical.clone());
+        for mapping in &mappings {
+            self.canonical_models_used
+                .insert(mapping.canonical_model.clone());
             self.mapped_models.push(MappingEntry {
                 provider: provider_name.to_string(),
-                model: model.clone(),
-                canonical: canonical.clone(),
+                model: mapping.provider_model.clone(),
+                canonical: mapping.canonical_model.clone(),
+                recommended: recommended_set.contains(mapping.provider_model.as_str()),
             });
         }
 
@@ -123,13 +135,13 @@ impl MappingReport {
     }
 
     fn print_summary(&self) {
-        println!("\n{}", "=".repeat(80));
+        println!("\n{SEPARATOR}");
         println!("CANONICAL MODEL MAPPING REPORT");
-        println!("{}", "=".repeat(80));
+        println!("{SEPARATOR}");
         println!("\nGenerated: {}\n", self.timestamp);
 
         println!("Models Checked Per Provider:");
-        println!("{}", "-".repeat(80));
+        println!("{SUBSEPARATOR}");
         let mut providers: Vec<_> = self.model_counts.iter().collect();
         providers.sort_by_key(|(name, _)| *name);
         for (provider, count) in providers {
@@ -145,9 +157,9 @@ impl MappingReport {
             );
         }
 
-        println!("\n{}", "=".repeat(80));
+        println!("\n{SEPARATOR}");
         println!("UNMAPPED MODELS ({})", self.unmapped_models.len());
-        println!("{}", "=".repeat(80));
+        println!("{SEPARATOR}");
 
         if self.unmapped_models.is_empty() {
             println!("✓ All models are mapped to canonical models!");
@@ -173,12 +185,12 @@ impl MappingReport {
             }
         }
 
-        println!("\n{}", "=".repeat(80));
+        println!("\n{SEPARATOR}");
         println!(
             "CANONICAL MODELS REFERENCED ({})",
             self.canonical_models_used.len()
         );
-        println!("{}", "=".repeat(80));
+        println!("{SEPARATOR}");
         if self.canonical_models_used.is_empty() {
             println!("  (none yet)");
         } else {
@@ -189,56 +201,55 @@ impl MappingReport {
             }
         }
 
-        println!("\n{}", "=".repeat(80));
+        println!("\n{SEPARATOR}");
     }
 
     fn compare_with_previous(&self, previous: &MappingReport) {
-        println!("\n{}", "=".repeat(80));
+        println!("\n{SEPARATOR}");
         println!("CHANGES SINCE PREVIOUS RUN");
-        println!("{}", "=".repeat(80));
+        println!("{SEPARATOR}");
 
-        let mut prev_map: HashMap<(String, String), String> = HashMap::new();
-        for entry in &previous.mapped_models {
-            prev_map.insert(
-                (entry.provider.clone(), entry.model.clone()),
-                entry.canonical.clone(),
-            );
-        }
+        let prev_map: HashMap<(&str, &str), &str> = previous
+            .mapped_models
+            .iter()
+            .map(|e| {
+                (
+                    (e.provider.as_str(), e.model.as_str()),
+                    e.canonical.as_str(),
+                )
+            })
+            .collect();
 
-        let mut curr_map: HashMap<(String, String), String> = HashMap::new();
-        for entry in &self.mapped_models {
-            curr_map.insert(
-                (entry.provider.clone(), entry.model.clone()),
-                entry.canonical.clone(),
-            );
-        }
+        let curr_map: HashMap<(&str, &str), &str> = self
+            .mapped_models
+            .iter()
+            .map(|e| {
+                (
+                    (e.provider.as_str(), e.model.as_str()),
+                    e.canonical.as_str(),
+                )
+            })
+            .collect();
 
         let mut changed_mappings = Vec::new();
         let mut added_mappings = Vec::new();
         let mut removed_mappings = Vec::new();
 
-        for (key @ (provider, model), canonical) in &curr_map {
-            match prev_map.get(key) {
-                Some(prev_canonical) if prev_canonical != canonical => {
-                    changed_mappings.push((
-                        provider.clone(),
-                        model.clone(),
-                        prev_canonical.clone(),
-                        canonical.clone(),
-                    ));
+        for (&key @ (provider, model), &canonical) in &curr_map {
+            match prev_map.get(&key) {
+                Some(&prev_canonical) if prev_canonical != canonical => {
+                    changed_mappings.push((provider, model, prev_canonical, canonical));
                 }
                 None => {
-                    added_mappings.push((provider.clone(), model.clone(), canonical.clone()));
+                    added_mappings.push((provider, model, canonical));
                 }
-                _ => {
-                    // No change
-                }
+                _ => {}
             }
         }
 
-        for (key @ (provider, model), canonical) in &prev_map {
-            if !curr_map.contains_key(key) {
-                removed_mappings.push((provider.clone(), model.clone(), canonical.clone()));
+        for (&key @ (provider, model), &canonical) in &prev_map {
+            if !curr_map.contains_key(&key) {
+                removed_mappings.push((provider, model, canonical));
             }
         }
 
@@ -272,7 +283,7 @@ impl MappingReport {
             }
         }
 
-        println!("\n{}", "=".repeat(80));
+        println!("\n{SEPARATOR}");
     }
 
     fn save_to_file(&self, path: &PathBuf) -> Result<()> {
@@ -307,229 +318,237 @@ impl MappingReport {
     }
 }
 
-#[allow(clippy::too_many_lines)]
-async fn build_canonical_models() -> Result<()> {
-    println!("Fetching models from OpenRouter API...");
+fn data_file_path(filename: &str) -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("src/providers/canonical/data")
+        .join(filename)
+}
+
+async fn fetch_models_dev() -> Result<Value> {
+    println!("Fetching models from models.dev API...");
 
     let client = reqwest::Client::new();
     let response = client
-        .get(OPENROUTER_API_URL)
+        .get(MODELS_DEV_API_URL)
         .header("User-Agent", "goose/canonical-builder")
         .send()
         .await
-        .context("Failed to fetch from OpenRouter API")?;
+        .context("Failed to fetch from models.dev API")?;
 
-    let json: Value = response
+    response
         .json()
         .await
-        .context("Failed to parse OpenRouter response")?;
+        .context("Failed to parse models.dev response")
+}
 
-    let models = json["data"]
-        .as_array()
-        .context("Expected 'data' array in OpenRouter response")?
-        .clone();
+fn get_string(value: &Value, field: &str) -> Option<String> {
+    value.get(field).and_then(|v| v.as_str()).map(String::from)
+}
 
-    println!("Processing {} models from OpenRouter...", models.len());
+fn parse_modalities(model_data: &Value, field: &str) -> Vec<Modality> {
+    model_data
+        .get("modalities")
+        .and_then(|m| m.get(field))
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_str())
+                .filter_map(|s| {
+                    serde_json::from_value(serde_json::Value::String(s.to_string())).ok()
+                })
+                .collect()
+        })
+        .unwrap_or_else(|| vec![Modality::Text])
+}
 
-    // First pass: Group models by canonical ID and track the one with shortest name
-    let mut canonical_groups: HashMap<String, &Value> = HashMap::new();
-    let mut shortest_names: HashMap<String, String> = HashMap::new();
+fn process_model(
+    model_id: &str,
+    model_data: &Value,
+    normalized_provider: &str,
+) -> Result<(String, CanonicalModel)> {
+    let name = model_data["name"]
+        .as_str()
+        .with_context(|| format!("Model {} missing name", model_id))?;
 
-    for model in &models {
-        let id = model["id"].as_str().unwrap();
-        let name = model["name"].as_str().context("Model missing id field")?;
+    let canonical_id = canonical_name(normalized_provider, model_id);
 
-        // Skip OpenRouter-specific pricing variants (:free, :nitro)
-        // Keep :extended since it has different context length
-        if id.contains(":free") || id.contains(":nitro") {
-            continue;
-        }
+    let modalities = Modalities {
+        input: parse_modalities(model_data, "input"),
+        output: parse_modalities(model_data, "output"),
+    };
 
-        let canonical_id = canonical_name("openrouter", id);
+    let cost = match model_data.get("cost") {
+        Some(c) if !c.is_null() => Pricing {
+            input: c.get("input").and_then(|v| v.as_f64()),
+            output: c.get("output").and_then(|v| v.as_f64()),
+            cache_read: c.get("cache_read").and_then(|v| v.as_f64()),
+            cache_write: c.get("cache_write").and_then(|v| v.as_f64()),
+        },
+        _ => Pricing {
+            input: None,
+            output: None,
+            cache_read: None,
+            cache_write: None,
+        },
+    };
 
-        let provider = canonical_id.split('/').next().unwrap_or("");
-        if !ALLOWED_PROVIDERS.contains(&provider) {
-            continue;
-        }
-
-        let prompt_cost = model
-            .get("pricing")
-            .and_then(|p| p.get("prompt"))
-            .and_then(|v| v.as_str())
-            .and_then(|s| s.parse::<f64>().ok())
-            .unwrap_or(0.0);
-
-        let completion_cost = model
-            .get("pricing")
-            .and_then(|p| p.get("completion"))
-            .and_then(|v| v.as_str())
-            .and_then(|s| s.parse::<f64>().ok())
-            .unwrap_or(0.0);
-
-        let has_paid_pricing = prompt_cost > 0.0 || completion_cost > 0.0;
-
-        if let Some(existing_model) = canonical_groups.get(&canonical_id) {
-            let existing_name = shortest_names.get(&canonical_id).unwrap();
-
-            let existing_prompt = existing_model
-                .get("pricing")
-                .and_then(|p| p.get("prompt"))
-                .and_then(|v| v.as_str())
-                .and_then(|s| s.parse::<f64>().ok())
-                .unwrap_or(0.0);
-
-            let existing_completion = existing_model
-                .get("pricing")
-                .and_then(|p| p.get("completion"))
-                .and_then(|v| v.as_str())
-                .and_then(|s| s.parse::<f64>().ok())
-                .unwrap_or(0.0);
-
-            let existing_has_paid = existing_prompt > 0.0 || existing_completion > 0.0;
-
-            let should_replace = if has_paid_pricing != existing_has_paid {
-                has_paid_pricing // Prefer the one with paid pricing
-            } else {
-                name.len() < existing_name.len() // Both same pricing tier, prefer shorter name
-            };
-
-            if should_replace {
-                println!(
-                    "  Updating {} from '{}' (paid: {}) to '{}' (paid: {})",
-                    canonical_id,
-                    existing_model["id"].as_str().unwrap(),
-                    existing_has_paid,
-                    id,
-                    has_paid_pricing
-                );
-                shortest_names.insert(canonical_id.clone(), name.to_string());
-                canonical_groups.insert(canonical_id, model);
-            }
-        } else {
-            println!(
-                "  Adding: {} (from {}, paid: {})",
-                canonical_id, id, has_paid_pricing
-            );
-            shortest_names.insert(canonical_id.clone(), name.to_string());
-            canonical_groups.insert(canonical_id, model);
-        }
-    }
-
-    // Filter out beta/preview variants if non-beta version exists
-    let beta_suffixes = ["-beta", "-preview", "-alpha"];
-    let mut to_remove = Vec::new();
-
-    for canonical_id in canonical_groups.keys() {
-        for suffix in &beta_suffixes {
-            if canonical_id.ends_with(suffix) {
-                // Check if non-beta version exists
-                let base_id = canonical_id.strip_suffix(suffix).unwrap();
-                if canonical_groups.contains_key(base_id) {
-                    println!(
-                        "  Filtering out {} (non-beta version {} exists)",
-                        canonical_id, base_id
-                    );
-                    to_remove.push(canonical_id.clone());
-                    break;
-                }
-            }
-        }
-    }
-
-    for id in to_remove {
-        canonical_groups.remove(&id);
-        shortest_names.remove(&id);
-    }
-
-    // Second pass: Build the registry with the selected models
-    let mut registry = CanonicalModelRegistry::new();
-
-    for (canonical_id, model) in canonical_groups.iter() {
-        let name = shortest_names.get(canonical_id).unwrap();
-
-        let context_length = model["context_length"].as_u64().unwrap_or(128_000) as usize;
-
-        let max_completion_tokens = model
-            .get("top_provider")
-            .and_then(|tp| tp.get("max_completion_tokens"))
+    let limit = Limit {
+        context: model_data
+            .get("limit")
+            .and_then(|l| l.get("context"))
             .and_then(|v| v.as_u64())
-            .map(|v| v as usize);
+            .unwrap_or(DEFAULT_CONTEXT_LIMIT as u64) as usize,
+        output: model_data
+            .get("limit")
+            .and_then(|l| l.get("output"))
+            .and_then(|v| v.as_u64())
+            .map(|v| v as usize),
+    };
 
-        let mut input_modalities: Vec<String> = model
-            .get("architecture")
-            .and_then(|arch| arch.get("input_modalities"))
+    let canonical_model = CanonicalModel {
+        id: canonical_id.clone(),
+        name: name.to_string(),
+        family: get_string(model_data, "family"),
+        attachment: model_data.get("attachment").and_then(|v| v.as_bool()),
+        reasoning: model_data.get("reasoning").and_then(|v| v.as_bool()),
+        tool_call: model_data
+            .get("tool_call")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false),
+        temperature: model_data.get("temperature").and_then(|v| v.as_bool()),
+        knowledge: get_string(model_data, "knowledge"),
+        release_date: get_string(model_data, "release_date"),
+        last_updated: get_string(model_data, "last_updated"),
+        modalities,
+        open_weights: model_data.get("open_weights").and_then(|v| v.as_bool()),
+        cost,
+        limit,
+    };
+
+    let model_name = canonical_id
+        .strip_prefix(&format!("{}/", normalized_provider))
+        .unwrap_or(model_id)
+        .to_string();
+
+    Ok((model_name, canonical_model))
+}
+
+fn collect_provider_metadata(
+    providers_obj: &serde_json::Map<String, Value>,
+) -> Vec<ProviderMetadata> {
+    let mut metadata_list = Vec::new();
+
+    for (provider_id, provider_data) in providers_obj {
+        let npm = match provider_data.get("npm").and_then(|v| v.as_str()) {
+            Some(n) if !n.is_empty() => n,
+            _ => continue,
+        };
+
+        if !is_compatible_provider(npm) {
+            continue;
+        }
+
+        let api = provider_data
+            .get("api")
+            .and_then(|v| v.as_str())
+            .map(String::from);
+
+        if api.is_none() {
+            continue;
+        }
+
+        let normalized_provider = normalize_provider_name(provider_id).to_string();
+        let doc = provider_data
+            .get("doc")
+            .and_then(|v| v.as_str())
+            .map(String::from);
+        let env = provider_data
+            .get("env")
             .and_then(|v| v.as_array())
             .map(|arr| {
                 arr.iter()
                     .filter_map(|v| v.as_str())
-                    .map(|s| s.to_string())
+                    .map(String::from)
                     .collect()
             })
-            .unwrap_or_else(|| vec!["text".to_string()]);
-        input_modalities.sort();
+            .unwrap_or_default();
+        let display_name = provider_data
+            .get("name")
+            .and_then(|v| v.as_str())
+            .unwrap_or(provider_id)
+            .to_string();
+        let model_count = provider_data
+            .get("models")
+            .and_then(|v| v.as_object())
+            .map(|models| models.len())
+            .unwrap_or(0);
 
-        let mut output_modalities: Vec<String> = model
-            .get("architecture")
-            .and_then(|arch| arch.get("output_modalities"))
-            .and_then(|v| v.as_array())
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(|v| v.as_str())
-                    .map(|s| s.to_string())
-                    .collect()
-            })
-            .unwrap_or_else(|| vec!["text".to_string()]);
-        output_modalities.sort();
+        metadata_list.push(ProviderMetadata {
+            id: normalized_provider,
+            display_name,
+            npm: Some(npm.to_string()),
+            api,
+            doc,
+            env,
+            model_count,
+        });
 
-        let supports_tools = model
-            .get("supported_parameters")
-            .and_then(|v| v.as_array())
-            .map(|params| params.iter().any(|param| param.as_str() == Some("tools")))
-            .unwrap_or(false);
-
-        let pricing_obj = model
-            .get("pricing")
-            .context("Model missing pricing field")?;
-        let pricing = Pricing {
-            prompt: pricing_obj
-                .get("prompt")
-                .and_then(|v| v.as_str())
-                .and_then(|s| s.parse().ok()),
-            completion: pricing_obj
-                .get("completion")
-                .and_then(|v| v.as_str())
-                .and_then(|s| s.parse().ok()),
-            request: pricing_obj
-                .get("request")
-                .and_then(|v| v.as_str())
-                .and_then(|s| s.parse().ok()),
-            image: pricing_obj
-                .get("image")
-                .and_then(|v| v.as_str())
-                .and_then(|s| s.parse().ok()),
-        };
-
-        let canonical_model = CanonicalModel {
-            id: canonical_id.clone(),
-            name: name.to_string(),
-            context_length,
-            max_completion_tokens,
-            input_modalities,
-            output_modalities,
-            supports_tools,
-            pricing,
-        };
-
-        registry.register(canonical_model);
+        println!("  Added {} ({}) - {} models", provider_id, npm, model_count);
     }
 
-    let output_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("src/providers/canonical/data/canonical_models.json");
+    metadata_list
+}
+
+async fn build_canonical_models() -> Result<()> {
+    let json = fetch_models_dev().await?;
+
+    let providers_obj = json
+        .as_object()
+        .context("Expected object in models.dev response")?;
+
+    let mut registry = CanonicalModelRegistry::new();
+    let mut total_models = 0;
+
+    for (provider_key, provider_data) in providers_obj {
+        let models = match provider_data.get("models").and_then(|v| v.as_object()) {
+            Some(m) => m,
+            None => continue,
+        };
+
+        let normalized_provider = normalize_provider_name(provider_key);
+
+        println!(
+            "\nProcessing {} ({} models)...",
+            normalized_provider,
+            models.len()
+        );
+
+        for (model_id, model_data) in models {
+            let (model_name, canonical_model) =
+                process_model(model_id, model_data, normalized_provider)?;
+            registry.register(normalized_provider, &model_name, canonical_model);
+            total_models += 1;
+        }
+    }
+
+    let output_path = data_file_path("canonical_models.json");
     registry.to_file(&output_path)?;
     println!(
         "\n✓ Wrote {} models to {}",
-        registry.count(),
+        total_models,
         output_path.display()
+    );
+
+    println!("\n\nCollecting provider metadata from models.dev...");
+    let provider_metadata_list = collect_provider_metadata(providers_obj);
+
+    let provider_metadata_path = data_file_path("provider_metadata.json");
+    let provider_metadata_json = serde_json::to_string_pretty(&provider_metadata_list)?;
+    std::fs::write(&provider_metadata_path, provider_metadata_json)?;
+    println!(
+        "✓ Wrote {} providers metadata to {}",
+        provider_metadata_list.len(),
+        provider_metadata_path.display()
     );
 
     Ok(())
@@ -538,30 +557,37 @@ async fn build_canonical_models() -> Result<()> {
 async fn check_provider(
     provider_name: &str,
     model_for_init: &str,
-) -> Result<(Vec<String>, Vec<ModelMapping>)> {
+) -> Result<(Vec<String>, Vec<ModelMapping>, Vec<String>)> {
     println!("Checking provider: {}", provider_name);
 
-    let provider = match create_with_named_model(provider_name, model_for_init).await {
+    let provider = match create_with_named_model(provider_name, model_for_init, Vec::new()).await {
         Ok(p) => p,
         Err(e) => {
             println!("  ⚠ Failed to create provider: {}", e);
             println!("  This is expected if credentials are not configured.");
-            return Ok((Vec::new(), Vec::new()));
+            return Ok((Vec::new(), Vec::new(), Vec::new()));
         }
     };
 
     let fetched_models = match provider.fetch_supported_models().await {
-        Ok(Some(models)) => {
+        Ok(models) => {
             println!("  ✓ Fetched {} models", models.len());
             models
-        }
-        Ok(None) => {
-            println!("  ⚠ Provider does not support model listing");
-            Vec::new()
         }
         Err(e) => {
             println!("  ⚠ Failed to fetch models: {}", e);
             println!("  This is expected if credentials are not configured.");
+            Vec::new()
+        }
+    };
+
+    let recommended_models = match provider.fetch_recommended_models().await {
+        Ok(models) => {
+            println!("  ✓ Found {} recommended models", models.len());
+            models
+        }
+        Err(e) => {
+            println!("  ⚠ Failed to fetch recommended models: {}", e);
             Vec::new()
         }
     };
@@ -582,36 +608,39 @@ async fn check_provider(
     }
     println!("  ✓ Found {} mappings", mappings.len());
 
-    Ok((fetched_models, mappings))
+    Ok((fetched_models, mappings, recommended_models))
 }
 
 async fn check_canonical_mappings() -> Result<()> {
-    println!("\n{}", "=".repeat(80));
+    println!("\n{SEPARATOR}");
     println!("Canonical Model Checker");
     println!("Checking model mappings for top providers...\n");
 
-    // Define providers to check with their default models
     let providers = vec![
         ("anthropic", "claude-3-5-sonnet-20241022"),
         ("openai", "gpt-4"),
         ("openrouter", "anthropic/claude-3.5-sonnet"),
         ("google", "gemini-1.5-pro-002"),
+        ("databricks", "claude-3-5-sonnet-20241022"),
         ("tetrate", "claude-3-5-sonnet-computer-use"),
         ("xai", "grok-code-fast-1"),
+        ("azure_openai", "gpt-4o"),
+        ("aws_bedrock", "anthropic.claude-3-5-sonnet-20241022-v2:0"),
+        ("venice", "llama-3.3-70b"),
+        ("gcp_vertex_ai", "gemini-1.5-pro-002"),
     ];
 
     let mut report = MappingReport::new();
 
     for (provider_name, default_model) in providers {
-        let (fetched, mappings) = check_provider(provider_name, default_model).await?;
-        report.add_provider_results(provider_name, fetched, mappings);
+        let (fetched, mappings, recommended) = check_provider(provider_name, default_model).await?;
+        report.add_provider_results(provider_name, fetched, mappings, recommended);
         println!();
     }
 
     report.print_summary();
 
-    let output_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("src/providers/canonical/data/canonical_mapping_report.json");
+    let output_path = data_file_path("canonical_mapping_report.json");
 
     if output_path.exists() {
         if let Ok(previous) = MappingReport::load_from_file(&output_path) {
@@ -629,10 +658,8 @@ async fn check_canonical_mappings() -> Result<()> {
 async fn main() -> Result<()> {
     let args = Args::parse();
 
-    // Build canonical models
     build_canonical_models().await?;
 
-    // Run the checker unless --no-check is passed
     if !args.no_check {
         check_canonical_mappings().await?;
     }

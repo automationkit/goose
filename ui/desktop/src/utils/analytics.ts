@@ -69,7 +69,16 @@ export type AnalyticsEvent =
   | { name: 'onboarding_started'; properties: Record<string, never> }
   | {
       name: 'onboarding_provider_selected';
-      properties: { method: 'api_key' | 'openrouter' | 'tetrate' | 'ollama' | 'other' };
+      properties: {
+        method:
+          | 'api_key'
+          | 'openrouter'
+          | 'tetrate'
+          | 'chatgpt_codex'
+          | 'ollama'
+          | 'local'
+          | 'other';
+      };
     }
   | {
       name: 'onboarding_completed';
@@ -78,7 +87,10 @@ export type AnalyticsEvent =
   | { name: 'onboarding_abandoned'; properties: { step: string; duration_seconds?: number } }
   | {
       name: 'onboarding_setup_failed';
-      properties: { provider: 'openrouter' | 'tetrate'; error_message?: string };
+      properties: {
+        provider: 'openrouter' | 'tetrate' | 'chatgpt_codex' | 'local';
+        error_message?: string;
+      };
     }
   | {
       name: 'error_occurred';
@@ -166,7 +178,7 @@ export type AnalyticsEvent =
   | {
       name: 'input_voice_dictation';
       properties: {
-        action: 'start' | 'stop' | 'transcribed' | 'error';
+        action: 'start' | 'stop' | 'transcribed' | 'error' | 'auto_submit';
         duration_seconds?: number;
         error_type?: string;
       };
@@ -239,10 +251,10 @@ export function trackPageView(page: string, referrer?: string): void {
 export function trackError(
   errorType: string,
   options: {
-    component?: string; // React component name
-    page?: string; // Current route/page
-    action?: string; // What user was doing
-    stackSummary?: string; // Use getStackSummary() to generate
+    component?: string;
+    page?: string;
+    action?: string;
+    stackSummary?: string;
     recoverable?: boolean;
   } = {}
 ): void {
@@ -282,7 +294,7 @@ export function trackOnboardingStarted(): void {
 }
 
 export function trackOnboardingProviderSelected(
-  method: 'api_key' | 'openrouter' | 'tetrate' | 'ollama' | 'other'
+  method: 'api_key' | 'openrouter' | 'tetrate' | 'chatgpt_codex' | 'ollama' | 'local' | 'other'
 ): void {
   trackEvent({
     name: 'onboarding_provider_selected',
@@ -315,7 +327,7 @@ export function trackOnboardingAbandoned(step: string): void {
 }
 
 export function trackOnboardingSetupFailed(
-  provider: 'openrouter' | 'tetrate',
+  provider: 'openrouter' | 'tetrate' | 'chatgpt_codex' | 'local',
   errorMessage?: string
 ): void {
   trackEvent({
@@ -591,7 +603,7 @@ export function trackFileAttached(fileType: 'file' | 'directory'): void {
 }
 
 export function trackVoiceDictation(
-  action: 'start' | 'stop' | 'transcribed' | 'error',
+  action: 'start' | 'stop' | 'transcribed' | 'error' | 'auto_submit',
   durationSeconds?: number,
   errorType?: string
 ): void {

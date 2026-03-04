@@ -1,4 +1,5 @@
-import { ProviderDetails } from '../../../api';
+import { ProviderDetails, getProviderModels, listLocalModels } from '../../../api';
+import { errorMessage as getErrorMessage } from '../../../utils/conversionUtils';
 
 export default interface Model {
   id?: number; // Make `id` optional to allow user-defined models
@@ -46,30 +47,52 @@ export interface ProviderModelsResult {
   provider: ProviderDetails;
   models: string[] | null;
   error: string | null;
+  warning: string | null;
 }
 
-/**
- * Fetches recommended models for all active providers in parallel.
- * Falls back to known_models if fetching fails or returns no models.
- */
 export async function fetchModelsForProviders(
-  activeProviders: ProviderDetails[],
-  getProviderModelsFunc: (providerName: string) => Promise<string[]>
+  activeProviders: ProviderDetails[]
 ): Promise<ProviderModelsResult[]> {
   const modelPromises = activeProviders.map(async (p) => {
-    const providerName = p.name;
     try {
-      let models = await getProviderModelsFunc(providerName);
-      if ((!models || models.length === 0) && p.metadata.known_models?.length) {
-        models = p.metadata.known_models.map((m) => m.name);
+      // For local provider, use listLocalModels and filter to only downloaded models
+      if (p.name === 'local') {
+        const response = await listLocalModels();
+        const allModels = response.data || [];
+        const downloadedModels = allModels
+          .filter((m) => m.status.state === 'Downloaded')
+          .map((m) => m.id);
+        return { provider: p, models: downloadedModels, error: null, warning: null };
       }
-      return { provider: p, models, error: null };
+
+      const response = await getProviderModels({
+        path: { name: p.name },
+        throwOnError: true,
+      });
+      const models = response.data || [];
+      return { provider: p, models, error: null, warning: null };
     } catch (e: unknown) {
-      const errorMessage = `Failed to fetch models for ${providerName}${e instanceof Error ? `: ${e.message}` : ''}`;
+      // For custom providers, fall back to the configured model list
+      if (p.provider_type === 'Custom') {
+        const fallbackModels = p.metadata.known_models.map((m) => m.name);
+        if (fallbackModels.length > 0) {
+          console.warn(`Failed to fetch models for ${p.name}:`, getErrorMessage(e));
+          return {
+            provider: p,
+            models: fallbackModels,
+            error: null,
+            warning: `Could not fetch models from provider — showing configured models instead.`,
+          };
+        }
+      }
+
+      const errMsg = getErrorMessage(e);
+      const errorMessage = `Failed to fetch models for ${p.name}${errMsg ? `: ${errMsg}` : ''}`;
       return {
         provider: p,
         models: null,
         error: errorMessage,
+        warning: null,
       };
     }
   });

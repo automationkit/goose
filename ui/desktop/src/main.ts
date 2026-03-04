@@ -8,6 +8,7 @@ import {
   ipcMain,
   Menu,
   MenuItem,
+  net,
   Notification,
   powerSaveBlocker,
   screen,
@@ -24,19 +25,17 @@ import path from 'node:path';
 import os from 'node:os';
 import { spawn } from 'child_process';
 import 'dotenv/config';
-import { checkServerStatus, startGoosed } from './goosed';
+import { checkServerStatus } from './goosed';
+import { startGoosed } from './goosed';
+import { createClient, createConfig } from './api/client';
 import { expandTilde } from './utils/pathUtils';
 import log from './utils/logger';
 import { ensureWinShims } from './utils/winShims';
 import { addRecentDir, loadRecentDirs } from './utils/recentDirs';
-import {
-  EnvToggles,
-  loadSettings,
-  saveSettings,
-  updateEnvironmentVariables,
-} from './utils/settings';
+import { formatAppName, errorMessage, formatErrorForLogging } from './utils/conversionUtils';
+import type { Settings, SettingKey } from './utils/settings';
+import { defaultSettings, getKeyboardShortcuts } from './utils/settings';
 import * as crypto from 'crypto';
-// import electron from "electron";
 import * as yaml from 'yaml';
 import windowStateKeeper from 'electron-window-state';
 import {
@@ -48,89 +47,48 @@ import {
 } from './utils/autoUpdater';
 import { UPDATES_ENABLED } from './updates';
 import './utils/recipeHash';
-import { Client, createClient, createConfig } from './api/client';
+import { Client } from './api/client';
 import { GooseApp } from './api';
 import installExtension, { REACT_DEVELOPER_TOOLS } from 'electron-devtools-installer';
+import { BLOCKED_PROTOCOLS, WEB_PROTOCOLS } from './utils/urlSecurity';
 
-// Updater functions (moved here to keep updates.ts minimal for release replacement)
 function shouldSetupUpdater(): boolean {
   // Setup updater if either the flag is enabled OR dev updates are enabled
   return UPDATES_ENABLED || process.env.ENABLE_DEV_UPDATES === 'true';
 }
 
-// Define temp directory for pasted images
-const gooseTempDir = path.join(app.getPath('temp'), 'goose-pasted-images');
+// Settings management
+const SETTINGS_FILE = path.join(app.getPath('userData'), 'settings.json');
 
-// Function to ensure the temporary directory exists
-async function ensureTempDirExists(): Promise<string> {
-  try {
-    // Check if the path already exists
-    try {
-      const stats = await fs.stat(gooseTempDir);
-
-      // If it exists but is not a directory, remove it and recreate
-      if (!stats.isDirectory()) {
-        await fs.unlink(gooseTempDir);
-        await fs.mkdir(gooseTempDir, { recursive: true });
-      }
-
-      // Startup cleanup: remove old files and any symlinks
-      const files = await fs.readdir(gooseTempDir);
-      const now = Date.now();
-      const MAX_AGE = 24 * 60 * 60 * 1000; // 24 hours in milliseconds
-
-      for (const file of files) {
-        const filePath = path.join(gooseTempDir, file);
-        try {
-          const fileStats = await fs.lstat(filePath);
-
-          // Always remove symlinks
-          if (fileStats.isSymbolicLink()) {
-            console.warn(
-              `[Main] Found symlink in temp directory during startup: ${filePath}. Removing it.`
-            );
-            await fs.unlink(filePath);
-            continue;
-          }
-
-          // Remove old files (older than 24 hours)
-          if (fileStats.isFile()) {
-            const fileAge = now - fileStats.mtime.getTime();
-            if (fileAge > MAX_AGE) {
-              console.log(
-                `[Main] Removing old temp file during startup: ${filePath} (age: ${Math.round(fileAge / (60 * 60 * 1000))} hours)`
-              );
-              await fs.unlink(filePath);
-            }
-          }
-        } catch (fileError) {
-          // If we can't stat the file, try to remove it anyway
-          console.warn(`[Main] Could not stat file ${filePath}, attempting to remove:`, fileError);
-          try {
-            await fs.unlink(filePath);
-          } catch (unlinkError) {
-            console.error(`[Main] Failed to remove problematic file ${filePath}:`, unlinkError);
-          }
-        }
-      }
-    } catch (error) {
-      if (error && typeof error === 'object' && 'code' in error && error.code === 'ENOENT') {
-        // Directory doesn't exist, create it
-        await fs.mkdir(gooseTempDir, { recursive: true });
-      } else {
-        throw error;
-      }
-    }
-
-    // Set proper permissions on the directory (0755 = rwxr-xr-x)
-    await fs.chmod(gooseTempDir, 0o755);
-
-    console.log('[Main] Temporary directory for pasted images ensured:', gooseTempDir);
-  } catch (error) {
-    console.error('[Main] Failed to create temp directory:', gooseTempDir, error);
-    throw error; // Propagate error
+function getSettings(): Settings {
+  if (fsSync.existsSync(SETTINGS_FILE)) {
+    const data = fsSync.readFileSync(SETTINGS_FILE, 'utf8');
+    const stored = JSON.parse(data) as Partial<Settings>;
+    // Deep merge to ensure nested objects get their defaults too
+    return {
+      ...defaultSettings,
+      ...stored,
+      externalGoosed: {
+        ...defaultSettings.externalGoosed,
+        ...(stored.externalGoosed ?? {}),
+      },
+      keyboardShortcuts: {
+        ...defaultSettings.keyboardShortcuts,
+        ...(stored.keyboardShortcuts ?? {}),
+      },
+      sessionSharing: {
+        ...defaultSettings.sessionSharing,
+        ...(stored.sessionSharing ?? {}),
+      },
+    };
   }
-  return gooseTempDir;
+  return defaultSettings;
+}
+
+function updateSettings(modifier: (settings: Settings) => void): void {
+  const settings = getSettings();
+  modifier(settings);
+  fsSync.writeFileSync(SETTINGS_FILE, JSON.stringify(settings, null, 2));
 }
 
 async function configureProxy() {
@@ -152,9 +110,70 @@ async function configureProxy() {
 
 if (started) app.quit();
 
+// Accept self-signed certificates from the local goosed server.
+// Both certificate-error (renderer) and setCertificateVerifyProc (main-process
+// net.fetch) pin to the exact cert fingerprint emitted by goosed at startup.
+// Before the fingerprint is available (during the health-check bootstrap
+// window) any localhost cert is accepted so the server can come up.
+let pinnedCertFingerprint: string | null = null;
+
+function isLocalhost(hostname: string): boolean {
+  return hostname === '127.0.0.1' || hostname === 'localhost';
+}
+
+function normalizeFingerprint(fp: string): string {
+  if (fp.startsWith('sha256/')) {
+    const b64 = fp.slice('sha256/'.length);
+    const buf = Buffer.from(b64, 'base64');
+    return Array.from(buf)
+      .map((b) => b.toString(16).padStart(2, '0'))
+      .join(':')
+      .toUpperCase();
+  }
+  return fp.toUpperCase();
+}
+
+// Renderer requests: pin to the exact cert goosed generated once known.
+// Before the fingerprint is available (during the health-check bootstrap
+// window) any localhost cert is accepted so the server can come up.
+app.on('certificate-error', (event, _webContents, url, _error, certificate, callback) => {
+  const parsed = new URL(url);
+  if (!isLocalhost(parsed.hostname)) {
+    callback(false);
+    return;
+  }
+  if (pinnedCertFingerprint) {
+    const match =
+      normalizeFingerprint(certificate.fingerprint) === pinnedCertFingerprint.toUpperCase();
+    event.preventDefault();
+    callback(match);
+  } else {
+    event.preventDefault();
+    callback(true);
+  }
+});
+
+// Main-process net.fetch: pin to the exact cert goosed generated.
+app.whenReady().then(() => {
+  session.defaultSession.setCertificateVerifyProc((request, callback) => {
+    if (!isLocalhost(request.hostname)) {
+      callback(-3);
+      return;
+    }
+    if (!pinnedCertFingerprint) {
+      callback(0);
+      return;
+    }
+    const match =
+      normalizeFingerprint(request.certificate.fingerprint) === pinnedCertFingerprint.toUpperCase();
+    callback(match ? 0 : -3);
+  });
+});
+
 if (process.env.ENABLE_PLAYWRIGHT) {
-  console.log('[Main] Enabling Playwright remote debugging on port 9222');
-  app.commandLine.appendSwitch('remote-debugging-port', '9222');
+  const debugPort = process.env.PLAYWRIGHT_DEBUG_PORT || '9222';
+  console.log(`[Main] Enabling Playwright remote debugging on port ${debugPort}`);
+  app.commandLine.appendSwitch('remote-debugging-port', debugPort);
 }
 
 // In development mode, force registration as the default protocol client
@@ -202,18 +221,12 @@ if (process.platform !== 'darwin') {
             const deeplinkData = parseRecipeDeeplink(protocolUrl);
             const scheduledJobId = parsedUrl.searchParams.get('scheduledJob');
 
-            createChat(
-              app,
-              undefined,
-              openDir || undefined,
-              undefined,
-              undefined,
-              undefined,
-              deeplinkData?.config,
-              scheduledJobId || undefined,
-              undefined,
-              deeplinkData?.parameters
-            );
+            await createChat(app, {
+              dir: openDir || undefined,
+              recipeDeeplink: deeplinkData?.config,
+              scheduledJobId: scheduledJobId || undefined,
+              recipeParameters: deeplinkData?.parameters,
+            });
           });
           return; // Skip the rest of the handler
         }
@@ -262,7 +275,7 @@ async function handleProtocolUrl(url: string) {
     const targetWindow =
       existingWindows.length > 0
         ? existingWindows[0]
-        : await createChat(app, undefined, openDir || undefined);
+        : await createChat(app, { dir: openDir || undefined });
     await processProtocolUrl(parsedUrl, targetWindow);
   } else {
     // For other URL types, reuse existing window if available
@@ -274,7 +287,7 @@ async function handleProtocolUrl(url: string) {
       }
       firstOpenWindow.focus();
     } else {
-      firstOpenWindow = await createChat(app, undefined, openDir || undefined);
+      firstOpenWindow = await createChat(app, { dir: openDir || undefined });
     }
 
     if (firstOpenWindow) {
@@ -303,18 +316,12 @@ async function processProtocolUrl(parsedUrl: URL, window: BrowserWindow) {
     const scheduledJobId = parsedUrl.searchParams.get('scheduledJob');
 
     // Create a new window and ignore the passed-in window
-    createChat(
-      app,
-      undefined,
-      openDir || undefined,
-      undefined,
-      undefined,
-      undefined,
-      deeplinkData?.config,
-      scheduledJobId || undefined,
-      undefined,
-      deeplinkData?.parameters
-    );
+    await createChat(app, {
+      dir: openDir || undefined,
+      recipeDeeplink: deeplinkData?.config,
+      scheduledJobId: scheduledJobId || undefined,
+      recipeParameters: deeplinkData?.parameters,
+    });
     pendingDeepLink = null;
   }
 }
@@ -342,18 +349,12 @@ app.on('open-url', async (_event, url) => {
       }
       const scheduledJobId = parsedUrl.searchParams.get('scheduledJob');
 
-      await createChat(
-        app,
-        undefined,
-        openDir || undefined,
-        undefined,
-        undefined,
-        undefined,
-        deeplinkData?.config,
-        scheduledJobId || undefined,
-        undefined,
-        deeplinkData?.parameters
-      );
+      await createChat(app, {
+        dir: openDir || undefined,
+        recipeDeeplink: deeplinkData?.config,
+        scheduledJobId: scheduledJobId || undefined,
+        recipeParameters: deeplinkData?.parameters,
+      });
       windowDeeplinkURL = null;
       return;
     }
@@ -376,7 +377,7 @@ app.on('open-url', async (_event, url) => {
       }
     } else {
       openUrlHandledLaunch = true;
-      firstOpenWindow = await createChat(app, undefined, openDir || undefined);
+      firstOpenWindow = await createChat(app, { dir: openDir || undefined });
     }
   }
 });
@@ -427,7 +428,7 @@ async function handleFileOpen(filePath: string) {
     addRecentDir(targetDir);
 
     // Create new window for the directory
-    const newWindow = await createChat(app, undefined, targetDir);
+    const newWindow = await createChat(app, { dir: targetDir });
 
     // Focus the new window
     if (newWindow) {
@@ -449,8 +450,11 @@ async function handleFileOpen(filePath: string) {
 declare var MAIN_WINDOW_VITE_DEV_SERVER_URL: string;
 declare var MAIN_WINDOW_VITE_NAME: string;
 
-// State for environment variable toggles
-let envToggles: EnvToggles = loadSettings().envToggles;
+function getAppUrl(): URL {
+  return MAIN_WINDOW_VITE_DEV_SERVER_URL
+    ? new URL(MAIN_WINDOW_VITE_DEV_SERVER_URL)
+    : pathToFileURL(path.join(__dirname, `../renderer/${MAIN_WINDOW_VITE_NAME}/index.html`));
+}
 
 // Parse command line arguments
 const parseArgs = () => {
@@ -494,7 +498,7 @@ const { defaultProvider, defaultModel, predefinedModels, baseUrlShare, version }
 
 const GENERATED_SECRET = crypto.randomBytes(32).toString('hex');
 
-const getServerSecret = (settings: ReturnType<typeof loadSettings>): string => {
+const getServerSecret = (settings: Settings): string => {
   if (settings.externalGoosed?.enabled && settings.externalGoosed.secret) {
     return settings.externalGoosed.secret;
   }
@@ -508,7 +512,7 @@ let appConfig = {
   GOOSE_DEFAULT_PROVIDER: defaultProvider,
   GOOSE_DEFAULT_MODEL: defaultModel,
   GOOSE_PREDEFINED_MODELS: predefinedModels,
-  GOOSE_API_HOST: 'http://127.0.0.1',
+  GOOSE_API_HOST: 'https://localhost',
   GOOSE_WORKING_DIR: '',
   // If GOOSE_ALLOWLIST_WARNING env var is not set, defaults to false (strict blocking mode)
   GOOSE_ALLOWLIST_WARNING: process.env.GOOSE_ALLOWLIST_WARNING === 'true',
@@ -516,35 +520,56 @@ let appConfig = {
 
 const windowMap = new Map<number, BrowserWindow>();
 const goosedClients = new Map<number, Client>();
+const appWindows = new Map<string, BrowserWindow>();
 
-// Track power save blockers per window
 const windowPowerSaveBlockers = new Map<number, number>(); // windowId -> blockerId
 // Track pending initial messages per window
 const pendingInitialMessages = new Map<number, string>(); // windowId -> initialMessage
 
-const createChat = async (
-  app: App,
-  initialMessage?: string,
-  dir?: string,
-  _version?: string,
-  resumeSessionId?: string,
-  viewType?: string,
-  recipeDeeplink?: string, // Raw deeplink decoded on server
-  scheduledJobId?: string, // Scheduled job ID if applicable
-  recipeId?: string,
-  recipeParameters?: Record<string, string> // Recipe parameter values from deeplink URL
-) => {
-  updateEnvironmentVariables(envToggles);
+interface CreateChatOptions {
+  initialMessage?: string;
+  dir?: string;
+  resumeSessionId?: string;
+  viewType?: string;
+  recipeDeeplink?: string;
+  recipeId?: string;
+  scheduledJobId?: string;
+  recipeParameters?: Record<string, string>;
+}
 
-  const settings = loadSettings();
+const createChat = async (app: App, options: CreateChatOptions = {}) => {
+  const {
+    initialMessage,
+    dir,
+    resumeSessionId,
+    viewType,
+    recipeDeeplink,
+    recipeId,
+    scheduledJobId,
+    recipeParameters,
+  } = options;
+  const settings = getSettings();
   const serverSecret = getServerSecret(settings);
 
   const goosedResult = await startGoosed({
-    app,
     serverSecret,
     dir: dir || os.homedir(),
     env: { GOOSE_PATH_ROOT: process.env.GOOSE_PATH_ROOT },
     externalGoosed: settings.externalGoosed,
+    isPackaged: app.isPackaged,
+    resourcesPath: app.isPackaged ? process.resourcesPath : undefined,
+    logger: log,
+  });
+
+  // Pin the certificate fingerprint so the cert handlers above only accept
+  // the exact cert that *this* goosed instance generated.
+  if (goosedResult.certFingerprint) {
+    pinnedCertFingerprint = goosedResult.certFingerprint;
+  }
+
+  app.on('will-quit', async () => {
+    log.info('App quitting, terminating goosed server');
+    await goosedResult.cleanup();
   });
 
   const { baseUrl, workingDir, process: goosedProcess, errorLog } = goosedResult;
@@ -581,8 +606,8 @@ const createChat = async (
           REQUEST_DIR: dir,
           GOOSE_BASE_URL_SHARE: baseUrlShare,
           GOOSE_VERSION: version,
-          recipeId: recipeId,
           recipeDeeplink: recipeDeeplink,
+          recipeId: recipeId,
           recipeParameters: recipeParameters,
           scheduledJobId: scheduledJobId,
           SECURITY_ML_MODEL_MAPPING: process.env.SECURITY_ML_MODEL_MAPPING,
@@ -601,9 +626,12 @@ const createChat = async (
       .catch((err) => log.info('failed to install react dev tools:', err));
   }
 
+  // Re-create the client with Electron's net.fetch so requests to the local
+  // self-signed HTTPS server go through the session's certificate handling.
   const goosedClient = createClient(
     createConfig({
       baseUrl,
+      fetch: net.fetch as unknown as typeof globalThis.fetch,
       headers: {
         'Content-Type': 'application/json',
         'X-Secret-Key': serverSecret,
@@ -628,17 +656,13 @@ const createChat = async (
       });
 
       if (response === 0) {
-        const updatedSettings = {
-          ...settings,
-          externalGoosed: {
-            enabled: false,
-            url: settings.externalGoosed?.url || '',
-            secret: settings.externalGoosed?.secret || '',
-          },
-        };
-        saveSettings(updatedSettings);
+        updateSettings((s) => {
+          if (s.externalGoosed) {
+            s.externalGoosed.enabled = false;
+          }
+        });
         mainWindow.destroy();
-        return createChat(app, initialMessage, dir);
+        return createChat(app, { initialMessage, dir });
       }
     } else {
       dialog.showMessageBoxSync({
@@ -717,14 +741,19 @@ const createChat = async (
     }
   });
 
-  // Handle new window creation for links
+  // Handle new window creation for links (fallback for any links not handled by onClick)
   mainWindow.webContents.setWindowOpenHandler(({ url }) => {
-    // Open all links in external browser
-    if (url.startsWith('http:') || url.startsWith('https:')) {
-      shell.openExternal(url);
+    try {
+      const protocol = new URL(url).protocol;
+      if (BLOCKED_PROTOCOLS.includes(protocol)) {
+        return { action: 'deny' };
+      }
+    } catch {
       return { action: 'deny' };
     }
-    return { action: 'allow' };
+
+    shell.openExternal(url);
+    return { action: 'deny' };
   });
 
   // Handle new-window events (alternative approach for external links)
@@ -732,13 +761,19 @@ const createChat = async (
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   mainWindow.webContents.on('new-window' as any, function (event: any, url: string) {
     event.preventDefault();
+    try {
+      const protocol = new URL(url).protocol;
+      if (BLOCKED_PROTOCOLS.includes(protocol)) {
+        return;
+      }
+    } catch {
+      return;
+    }
     shell.openExternal(url);
   });
 
   const windowId = mainWindow.id;
-  const url = MAIN_WINDOW_VITE_DEV_SERVER_URL
-    ? new URL(MAIN_WINDOW_VITE_DEV_SERVER_URL)
-    : pathToFileURL(path.join(__dirname, `../renderer/${MAIN_WINDOW_VITE_NAME}/index.html`));
+  const url = getAppUrl();
 
   let appPath = '/';
   const routeMap: Record<string, string> = {
@@ -767,14 +802,6 @@ const createChat = async (
   let searchParams = new URLSearchParams();
   if (resumeSessionId) {
     searchParams.set('resumeSessionId', resumeSessionId);
-    if (appPath === '/') {
-      appPath = '/pair';
-    }
-  }
-  // Only add recipeId to URL for the non-deeplink case (saved recipes launched from UI)
-  // For deeplinks, the recipe object is passed via appConfig, not URL params
-  if (recipeId) {
-    searchParams.set('recipeId', recipeId);
     if (appPath === '/') {
       appPath = '/pair';
     }
@@ -853,7 +880,14 @@ const createChat = async (
   return mainWindow;
 };
 
+let activeLauncherWindow: BrowserWindow | null = null;
+
 const createLauncher = () => {
+  if (activeLauncherWindow && !activeLauncherWindow.isDestroyed()) {
+    activeLauncherWindow.focus();
+    return activeLauncherWindow;
+  }
+
   const launcherWindow = new BrowserWindow({
     width: 600,
     height: 80,
@@ -889,12 +923,15 @@ const createLauncher = () => {
   );
 
   // Load launcher window content
-  const url = MAIN_WINDOW_VITE_DEV_SERVER_URL
-    ? new URL(MAIN_WINDOW_VITE_DEV_SERVER_URL)
-    : pathToFileURL(path.join(__dirname, `../renderer/${MAIN_WINDOW_VITE_NAME}/index.html`));
+  const url = getAppUrl();
 
   url.hash = '/launcher';
   launcherWindow.loadURL(formatUrl(url));
+  activeLauncherWindow = launcherWindow;
+
+  launcherWindow.on('closed', () => {
+    activeLauncherWindow = null;
+  });
 
   // Destroy window when it loses focus
   launcherWindow.on('blur', () => {
@@ -923,9 +960,9 @@ const destroyTray = () => {
 };
 
 const disableTray = () => {
-  const settings = loadSettings();
-  settings.showMenuBarIcon = false;
-  saveSettings(settings);
+  updateSettings((s) => {
+    s.showMenuBarIcon = false;
+  });
 };
 
 const createTray = () => {
@@ -969,7 +1006,7 @@ const showWindow = async () => {
     log.info('No windows are open, creating a new one...');
     const recentDirs = loadRecentDirs();
     const openDir = recentDirs.length > 0 ? recentDirs[0] : null;
-    await createChat(app, undefined, openDir || undefined);
+    await createChat(app, { dir: openDir || undefined });
     return;
   }
 
@@ -1001,8 +1038,8 @@ const buildRecentFilesMenu = () => {
   const recentDirs = loadRecentDirs();
   return recentDirs.map((dir) => ({
     label: dir,
-    click: () => {
-      createChat(app, undefined, dir);
+    click: async () => {
+      await createChat(app, { dir });
     },
   }));
 };
@@ -1090,19 +1127,11 @@ const openDirectoryDialog = async (): Promise<OpenDialogReturnValue> => {
     if (windowDeeplinkURL) {
       deeplinkData = parseRecipeDeeplink(windowDeeplinkURL);
     }
-    // Create a new window with the selected directory
-    await createChat(
-      app,
-      undefined,
-      dirToAdd,
-      undefined,
-      undefined,
-      undefined,
-      deeplinkData?.config,
-      undefined,
-      undefined,
-      deeplinkData?.parameters
-    );
+    await createChat(app, {
+      dir: dirToAdd,
+      recipeDeeplink: deeplinkData?.config,
+      recipeParameters: deeplinkData?.parameters,
+    });
   }
   return result;
 };
@@ -1125,8 +1154,7 @@ function parseRecipeDeeplink(url: string): RecipeDeeplinkData | undefined {
       try {
         recipeDeeplink = decodeURIComponent(recipeDeeplinkTmp);
       } catch (error) {
-        const errorMessage = error instanceof Error ? error.message : String(error);
-        console.error('[Main] parseRecipeDeeplink - Failed to decode:', errorMessage);
+        console.error('[Main] parseRecipeDeeplink - Failed to decode:', errorMessage(error));
         return undefined;
       }
     }
@@ -1170,12 +1198,12 @@ const handleFatalError = (error: Error) => {
 };
 
 process.on('uncaughtException', (error) => {
-  console.error('Uncaught Exception:', error);
+  console.error('Uncaught Exception:', formatErrorForLogging(error));
   handleFatalError(error);
 });
 
 process.on('unhandledRejection', (error) => {
-  console.error('Unhandled Rejection:', error);
+  console.error('Unhandled Rejection:', formatErrorForLogging(error));
   handleFatalError(error instanceof Error ? error : new Error(String(error)));
 });
 
@@ -1217,15 +1245,15 @@ ipcMain.on('react-ready', (event) => {
   log.info('React ready - window is prepared for deep links');
 });
 
-// Handle external URL opening
 ipcMain.handle('open-external', async (_event, url: string) => {
-  try {
-    await shell.openExternal(url);
-    return true;
-  } catch (error) {
-    console.error('Error opening external URL:', error);
-    throw error;
+  const parsedUrl = new URL(url);
+
+  if (BLOCKED_PROTOCOLS.includes(parsedUrl.protocol)) {
+    console.warn(`[Main] Blocked dangerous protocol: ${parsedUrl.protocol}`);
+    return;
   }
+
+  await shell.openExternal(url);
 });
 
 ipcMain.handle('directory-chooser', async () => {
@@ -1241,28 +1269,48 @@ ipcMain.handle('add-recent-dir', (_event, dir: string) => {
   }
 });
 
-// Handle scheduling engine settings
-ipcMain.handle('get-settings', () => {
-  try {
-    return loadSettings();
-  } catch (error) {
-    console.error('Error getting settings:', error);
-    return null;
-  }
+ipcMain.handle('get-setting', (_event, key: SettingKey) => {
+  const settings = getSettings();
+  return settings[key];
 });
 
-ipcMain.handle('save-settings', (_event, settings) => {
-  try {
-    saveSettings(settings);
-    return true;
-  } catch (error) {
-    console.error('Error saving settings:', error);
-    return false;
+// Valid setting keys for runtime validation
+const validSettingKeys: Set<string> = new Set([
+  'showMenuBarIcon',
+  'showDockIcon',
+  'enableWakelock',
+  'spellcheckEnabled',
+  'externalGoosed',
+  'globalShortcut',
+  'keyboardShortcuts',
+  'theme',
+  'useSystemTheme',
+  'responseStyle',
+  'showPricing',
+  'sessionSharing',
+  'seenAnnouncementIds',
+]);
+
+ipcMain.handle('set-setting', (_event, key: SettingKey, value: unknown) => {
+  // Validate key at runtime to prevent prototype pollution
+  if (!validSettingKeys.has(key)) {
+    console.error(`Invalid setting key rejected: ${key}`);
+    return;
+  }
+
+  const settings = getSettings();
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  (settings as any)[key] = value;
+  fsSync.writeFileSync(SETTINGS_FILE, JSON.stringify(settings, null, 2));
+
+  // Re-register shortcuts if keyboard shortcuts changed
+  if (key === 'keyboardShortcuts') {
+    registerGlobalShortcuts();
   }
 });
 
 ipcMain.handle('get-secret-key', () => {
-  const settings = loadSettings();
+  const settings = getSettings();
   return getServerSecret(settings);
 });
 
@@ -1280,26 +1328,21 @@ ipcMain.handle('get-goosed-host-port', async (event) => {
 
 // Handle menu bar icon visibility
 ipcMain.handle('set-menu-bar-icon', async (_event, show: boolean) => {
-  try {
-    const settings = loadSettings();
-    settings.showMenuBarIcon = show;
-    saveSettings(settings);
+  updateSettings((s) => {
+    s.showMenuBarIcon = show;
+  });
 
-    if (show) {
-      createTray();
-    } else {
-      destroyTray();
-    }
-    return true;
-  } catch (error) {
-    console.error('Error setting menu bar icon:', error);
-    return false;
+  if (show) {
+    createTray();
+  } else {
+    destroyTray();
   }
+  return true;
 });
 
 ipcMain.handle('get-menu-bar-icon-state', () => {
   try {
-    const settings = loadSettings();
+    const settings = getSettings();
     return settings.showMenuBarIcon ?? true;
   } catch (error) {
     console.error('Error getting menu bar icon state:', error);
@@ -1309,35 +1352,31 @@ ipcMain.handle('get-menu-bar-icon-state', () => {
 
 // Handle dock icon visibility (macOS only)
 ipcMain.handle('set-dock-icon', async (_event, show: boolean) => {
-  try {
-    if (process.platform !== 'darwin') return false;
+  if (process.platform !== 'darwin') return false;
 
-    const settings = loadSettings();
-    settings.showDockIcon = show;
-    saveSettings(settings);
+  const settings = getSettings();
+  updateSettings((s) => {
+    s.showDockIcon = show;
+  });
 
-    if (show) {
-      app.dock?.show();
-    } else {
-      // Only hide the dock if we have a menu bar icon to maintain accessibility
-      if (settings.showMenuBarIcon) {
-        app.dock?.hide();
-        setTimeout(() => {
-          focusWindow();
-        }, 50);
-      }
+  if (show) {
+    app.dock?.show();
+  } else {
+    // Only hide the dock if we have a menu bar icon to maintain accessibility
+    if (settings.showMenuBarIcon) {
+      app.dock?.hide();
+      setTimeout(() => {
+        focusWindow();
+      }, 50);
     }
-    return true;
-  } catch (error) {
-    console.error('Error setting dock icon:', error);
-    return false;
   }
+  return true;
 });
 
 ipcMain.handle('get-dock-icon-state', () => {
   try {
     if (process.platform !== 'darwin') return true;
-    const settings = loadSettings();
+    const settings = getSettings();
     return settings.showDockIcon ?? true;
   } catch (error) {
     console.error('Error getting dock icon state:', error);
@@ -1403,39 +1442,34 @@ ipcMain.handle('open-notifications-settings', async () => {
 
 // Handle wakelock setting
 ipcMain.handle('set-wakelock', async (_event, enable: boolean) => {
-  try {
-    const settings = loadSettings();
-    settings.enableWakelock = enable;
-    saveSettings(settings);
+  updateSettings((s) => {
+    s.enableWakelock = enable;
+  });
 
-    // Stop all existing power save blockers when disabling the setting
-    if (!enable) {
-      for (const [windowId, blockerId] of windowPowerSaveBlockers.entries()) {
-        try {
-          powerSaveBlocker.stop(blockerId);
-          console.log(
-            `[Main] Stopped power save blocker ${blockerId} for window ${windowId} due to wakelock setting disabled`
-          );
-        } catch (error) {
-          console.error(
-            `[Main] Failed to stop power save blocker ${blockerId} for window ${windowId}:`,
-            error
-          );
-        }
+  // Stop all existing power save blockers when disabling the setting
+  if (!enable) {
+    for (const [windowId, blockerId] of windowPowerSaveBlockers.entries()) {
+      try {
+        powerSaveBlocker.stop(blockerId);
+        console.log(
+          `[Main] Stopped power save blocker ${blockerId} for window ${windowId} due to wakelock setting disabled`
+        );
+      } catch (error) {
+        console.error(
+          `[Main] Failed to stop power save blocker ${blockerId} for window ${windowId}:`,
+          error
+        );
       }
-      windowPowerSaveBlockers.clear();
     }
-
-    return true;
-  } catch (error) {
-    console.error('Error setting wakelock:', error);
-    return false;
+    windowPowerSaveBlockers.clear();
   }
+
+  return true;
 });
 
 ipcMain.handle('get-wakelock-state', () => {
   try {
-    const settings = loadSettings();
+    const settings = getSettings();
     return settings.enableWakelock ?? false;
   } catch (error) {
     console.error('Error getting wakelock state:', error);
@@ -1444,20 +1478,15 @@ ipcMain.handle('get-wakelock-state', () => {
 });
 
 ipcMain.handle('set-spellcheck', async (_event, enable: boolean) => {
-  try {
-    const settings = loadSettings();
-    settings.spellcheckEnabled = enable;
-    saveSettings(settings);
-    return true;
-  } catch (error) {
-    console.error('Error setting spellcheck:', error);
-    return false;
-  }
+  updateSettings((s) => {
+    s.spellcheckEnabled = enable;
+  });
+  return true;
 });
 
 ipcMain.handle('get-spellcheck-state', () => {
   try {
-    const settings = loadSettings();
+    const settings = getSettings();
     return settings.spellcheckEnabled ?? true;
   } catch (error) {
     console.error('Error getting spellcheck state:', error);
@@ -1498,203 +1527,6 @@ ipcMain.handle('select-file-or-directory', async (_event, defaultPath?: string) 
     return result.filePaths[0];
   }
   return null;
-});
-
-// IPC handler to save data URL to a temporary file
-ipcMain.handle('save-data-url-to-temp', async (_event, dataUrl: string, uniqueId: string) => {
-  console.log(`[Main] Received save-data-url-to-temp for ID: ${uniqueId}`);
-  try {
-    // Input validation for uniqueId - only allow alphanumeric characters and hyphens
-    if (!uniqueId || !/^[a-zA-Z0-9-]+$/.test(uniqueId) || uniqueId.length > 50) {
-      console.error('[Main] Invalid uniqueId format received.');
-      return { id: uniqueId, error: 'Invalid uniqueId format' };
-    }
-
-    // Input validation for dataUrl
-    if (!dataUrl || typeof dataUrl !== 'string' || dataUrl.length > 10 * 1024 * 1024) {
-      // 10MB limit
-      console.error('[Main] Invalid or too large data URL received.');
-      return { id: uniqueId, error: 'Invalid or too large data URL' };
-    }
-
-    const tempDir = await ensureTempDirExists();
-    const matches = dataUrl.match(/^data:(image\/(png|jpeg|jpg|gif|webp));base64,(.*)$/);
-
-    if (!matches || matches.length < 4) {
-      console.error('[Main] Invalid data URL format received.');
-      return { id: uniqueId, error: 'Invalid data URL format or unsupported image type' };
-    }
-
-    const imageExtension = matches[2]; // e.g., "png", "jpeg"
-    const base64Data = matches[3];
-
-    // Validate base64 data
-    if (!base64Data || !/^[A-Za-z0-9+/]*={0,2}$/.test(base64Data)) {
-      console.error('[Main] Invalid base64 data received.');
-      return { id: uniqueId, error: 'Invalid base64 data' };
-    }
-
-    const buffer = Buffer.from(base64Data, 'base64');
-
-    // Validate image size (max 5MB)
-    if (buffer.length > 5 * 1024 * 1024) {
-      console.error('[Main] Image too large.');
-      return { id: uniqueId, error: 'Image too large (max 5MB)' };
-    }
-
-    const randomString = crypto.randomBytes(8).toString('hex');
-    const fileName = `pasted-${uniqueId}-${randomString}.${imageExtension}`;
-    const filePath = path.join(tempDir, fileName);
-
-    // Ensure the resolved path is still within the temp directory
-    const resolvedPath = path.resolve(filePath);
-    const resolvedTempDir = path.resolve(tempDir);
-    if (!resolvedPath.startsWith(resolvedTempDir + path.sep)) {
-      console.error('[Main] Attempted path traversal detected.');
-      return { id: uniqueId, error: 'Invalid file path' };
-    }
-
-    await fs.writeFile(filePath, buffer);
-    console.log(`[Main] Saved image for ID ${uniqueId} to: ${filePath}`);
-    return { id: uniqueId, filePath: filePath };
-  } catch (error) {
-    console.error(`[Main] Failed to save image to temp for ID ${uniqueId}:`, error);
-    return { id: uniqueId, error: error instanceof Error ? error.message : 'Failed to save image' };
-  }
-});
-
-// IPC handler to serve temporary image files
-ipcMain.handle('get-temp-image', async (_event, filePath: string) => {
-  console.log(`[Main] Received get-temp-image for path: ${filePath}`);
-
-  // Input validation
-  if (!filePath || typeof filePath !== 'string') {
-    console.warn('[Main] Invalid file path provided for image serving');
-    return null;
-  }
-
-  // Ensure the path is within the designated temp directory
-  const resolvedPath = path.resolve(filePath);
-  const resolvedTempDir = path.resolve(gooseTempDir);
-
-  if (!resolvedPath.startsWith(resolvedTempDir + path.sep)) {
-    console.warn(`[Main] Attempted to access file outside designated temp directory: ${filePath}`);
-    return null;
-  }
-
-  try {
-    // Check if it's a regular file first, before trying realpath
-    const stats = await fs.lstat(filePath);
-    if (!stats.isFile()) {
-      console.warn(`[Main] Not a regular file, refusing to serve: ${filePath}`);
-      return null;
-    }
-
-    // Get the real paths for both the temp directory and the file to handle symlinks properly
-    let realTempDir: string;
-    let actualPath = filePath;
-
-    try {
-      realTempDir = await fs.realpath(gooseTempDir);
-      const realPath = await fs.realpath(filePath);
-
-      // Double-check that the real path is still within our real temp directory
-      if (!realPath.startsWith(realTempDir + path.sep)) {
-        console.warn(
-          `[Main] Real path is outside designated temp directory: ${realPath} not in ${realTempDir}`
-        );
-        return null;
-      }
-      actualPath = realPath;
-    } catch (realpathError) {
-      // If realpath fails, use the original path validation
-      console.log(
-        `[Main] realpath failed for ${filePath}, using original path validation:`,
-        realpathError instanceof Error ? realpathError.message : String(realpathError)
-      );
-    }
-
-    // Read the file and return as base64 data URL
-    const fileBuffer = await fs.readFile(actualPath);
-    const fileExtension = path.extname(actualPath).toLowerCase().substring(1);
-
-    // Validate file extension
-    const allowedExtensions = ['png', 'jpg', 'jpeg', 'gif', 'webp'];
-    if (!allowedExtensions.includes(fileExtension)) {
-      console.warn(`[Main] Unsupported file extension: ${fileExtension}`);
-      return null;
-    }
-
-    const mimeType = fileExtension === 'jpg' ? 'image/jpeg' : `image/${fileExtension}`;
-    const base64Data = fileBuffer.toString('base64');
-    const dataUrl = `data:${mimeType};base64,${base64Data}`;
-
-    console.log(`[Main] Served temp image: ${filePath}`);
-    return dataUrl;
-  } catch (error) {
-    console.error(`[Main] Failed to serve temp image: ${filePath}`, error);
-    return null;
-  }
-});
-ipcMain.on('delete-temp-file', async (_event, filePath: string) => {
-  console.log(`[Main] Received delete-temp-file for path: ${filePath}`);
-
-  // Input validation
-  if (!filePath || typeof filePath !== 'string') {
-    console.warn('[Main] Invalid file path provided for deletion');
-    return;
-  }
-
-  // Ensure the path is within the designated temp directory
-  const resolvedPath = path.resolve(filePath);
-  const resolvedTempDir = path.resolve(gooseTempDir);
-
-  if (!resolvedPath.startsWith(resolvedTempDir + path.sep)) {
-    console.warn(`[Main] Attempted to delete file outside designated temp directory: ${filePath}`);
-    return;
-  }
-
-  try {
-    // Check if it's a regular file first, before trying realpath
-    const stats = await fs.lstat(filePath);
-    if (!stats.isFile()) {
-      console.warn(`[Main] Not a regular file, refusing to delete: ${filePath}`);
-      return;
-    }
-
-    // Get the real paths for both the temp directory and the file to handle symlinks properly
-    let actualPath = filePath;
-
-    try {
-      const realTempDir = await fs.realpath(gooseTempDir);
-      const realPath = await fs.realpath(filePath);
-
-      // Double-check that the real path is still within our real temp directory
-      if (!realPath.startsWith(realTempDir + path.sep)) {
-        console.warn(
-          `[Main] Real path is outside designated temp directory: ${realPath} not in ${realTempDir}`
-        );
-        return;
-      }
-      actualPath = realPath;
-    } catch (realpathError) {
-      // If realpath fails, use the original path validation
-      console.log(
-        `[Main] realpath failed for ${filePath}, using original path validation:`,
-        realpathError instanceof Error ? realpathError.message : String(realpathError)
-      );
-    }
-
-    await fs.unlink(actualPath);
-    console.log(`[Main] Deleted temp file: ${filePath}`);
-  } catch (error) {
-    if (error && typeof error === 'object' && 'code' in error && error.code !== 'ENOENT') {
-      // ENOENT means file doesn't exist, which is fine
-      console.error(`[Main] Failed to delete temp file: ${filePath}`, error);
-    } else {
-      console.log(`[Main] Temp file already deleted or not found: ${filePath}`);
-    }
-  }
 });
 
 ipcMain.handle('check-ollama', async () => {
@@ -1851,7 +1683,7 @@ ipcMain.handle('get-allowed-extensions', async () => {
 const createNewWindow = async (app: App, dir?: string | null) => {
   const recentDirs = loadRecentDirs();
   const openDir = dir || (recentDirs.length > 0 ? recentDirs[0] : undefined);
-  return await createChat(app, undefined, openDir);
+  return await createChat(app, { dir: openDir });
 };
 
 const focusWindow = () => {
@@ -1863,6 +1695,33 @@ const focusWindow = () => {
     windows[windows.length - 1].webContents.send('focus-input');
   } else {
     createNewWindow(app);
+  }
+};
+
+const registerGlobalShortcuts = () => {
+  globalShortcut.unregisterAll();
+
+  const settings = getSettings();
+  const shortcuts = getKeyboardShortcuts(settings);
+
+  if (shortcuts.focusWindow) {
+    try {
+      globalShortcut.register(shortcuts.focusWindow, () => {
+        focusWindow();
+      });
+    } catch (e) {
+      console.error('Error registering focus window hotkey:', e);
+    }
+  }
+
+  if (shortcuts.quickLauncher) {
+    try {
+      globalShortcut.register(shortcuts.quickLauncher, () => {
+        createLauncher();
+      });
+    } catch (e) {
+      console.error('Error registering launcher hotkey:', e);
+    }
   }
 };
 
@@ -1890,12 +1749,15 @@ async function appMain() {
     const sources = [
       "'self'",
       'http://127.0.0.1:*',
+      'https://127.0.0.1:*',
+      'http://localhost:*',
+      'https://localhost:*',
       'https://api.github.com',
       'https://github.com',
       'https://objects.githubusercontent.com',
     ];
 
-    const settings = loadSettings();
+    const settings = getSettings();
     if (settings.externalGoosed?.enabled && settings.externalGoosed.url) {
       try {
         const externalUrl = new URL(settings.externalGoosed.url);
@@ -1932,34 +1794,27 @@ async function appMain() {
     });
   });
 
-  try {
-    globalShortcut.register('CommandOrControl+Alt+Shift+G', () => {
-      createLauncher();
+  // Migrate old settings format if needed (one-time migration)
+  const settings = getSettings();
+  if (!settings.keyboardShortcuts && settings.globalShortcut !== undefined) {
+    updateSettings((s) => {
+      s.keyboardShortcuts = getKeyboardShortcuts(s);
+      delete s.globalShortcut;
     });
-  } catch (e) {
-    console.error('Error registering launcher hotkey:', e);
   }
 
-  try {
-    globalShortcut.register('CommandOrControl+Alt+G', () => {
-      focusWindow();
-    });
-  } catch (e) {
-    console.error('Error registering focus window hotkey:', e);
-  }
+  // Register global shortcuts based on settings
+  registerGlobalShortcuts();
 
   session.defaultSession.webRequest.onBeforeSendHeaders((details, callback) => {
     details.requestHeaders['Origin'] = 'http://localhost:5173';
     callback({ cancel: false, requestHeaders: details.requestHeaders });
   });
 
-  // Create tray if enabled in settings
-  const settings = loadSettings();
   if (settings.showMenuBarIcon) {
     createTray();
   }
 
-  // Handle dock icon visibility (macOS only)
   if (process.platform === 'darwin' && !settings.showDockIcon && settings.showMenuBarIcon) {
     app.dock?.hide();
   }
@@ -1982,9 +1837,8 @@ async function appMain() {
         log.error('Error setting up auto-updater:', error);
       }
     }
-  }, 2000); // 2 second delay after window is shown
+  }, 2000);
 
-  // Setup macOS dock menu
   if (process.platform === 'darwin') {
     const dockMenu = Menu.buildFromTemplate([
       {
@@ -1997,39 +1851,37 @@ async function appMain() {
     app.dock?.setMenu(dockMenu);
   }
 
-  // Get the existing menu
   const menu = Menu.getApplicationMenu();
 
-  // App menu
+  const shortcuts = getKeyboardShortcuts(settings);
+
   const appMenu = menu?.items.find((item) => item.label === 'Goose');
   if (appMenu?.submenu) {
-    // add Settings to app menu after About
     appMenu.submenu.insert(1, new MenuItem({ type: 'separator' }));
-    appMenu.submenu.insert(
-      1,
-      new MenuItem({
-        label: 'Settings',
-        accelerator: 'CmdOrCtrl+,',
-        click() {
-          const focusedWindow = BrowserWindow.getFocusedWindow();
-          if (focusedWindow) focusedWindow.webContents.send('set-view', 'settings');
-        },
-      })
-    );
+    if (shortcuts.settings) {
+      appMenu.submenu.insert(
+        1,
+        new MenuItem({
+          label: 'Settings',
+          accelerator: shortcuts.settings,
+          click() {
+            const focusedWindow = BrowserWindow.getFocusedWindow();
+            if (focusedWindow) focusedWindow.webContents.send('set-view', 'settings');
+          },
+        })
+      );
+    }
     appMenu.submenu.insert(1, new MenuItem({ type: 'separator' }));
   }
 
-  // Add Find submenu to Edit menu
   const editMenu = menu?.items.find((item) => item.label === 'Edit');
   if (editMenu?.submenu) {
-    // Find the index of Select All to insert after it
     const selectAllIndex = editMenu.submenu.items.findIndex((item) => item.label === 'Select All');
 
-    // Create Find submenu
     const findSubmenu = Menu.buildFromTemplate([
       {
         label: 'Find…',
-        accelerator: process.platform === 'darwin' ? 'Command+F' : 'Control+F',
+        accelerator: shortcuts.find || undefined,
         click() {
           const focusedWindow = BrowserWindow.getFocusedWindow();
           if (focusedWindow) focusedWindow.webContents.send('find-command');
@@ -2037,7 +1889,7 @@ async function appMain() {
       },
       {
         label: 'Find Next',
-        accelerator: process.platform === 'darwin' ? 'Command+G' : 'Control+G',
+        accelerator: shortcuts.findNext || undefined,
         click() {
           const focusedWindow = BrowserWindow.getFocusedWindow();
           if (focusedWindow) focusedWindow.webContents.send('find-next');
@@ -2045,7 +1897,7 @@ async function appMain() {
       },
       {
         label: 'Find Previous',
-        accelerator: process.platform === 'darwin' ? 'Shift+Command+G' : 'Shift+Control+G',
+        accelerator: shortcuts.findPrevious || undefined,
         click() {
           const focusedWindow = BrowserWindow.getFocusedWindow();
           if (focusedWindow) focusedWindow.webContents.send('find-previous');
@@ -2062,7 +1914,6 @@ async function appMain() {
       },
     ]);
 
-    // Add Find submenu to Edit menu
     editMenu.submenu.insert(
       selectAllIndex + 1,
       new MenuItem({
@@ -2075,44 +1926,51 @@ async function appMain() {
   const fileMenu = menu?.items.find((item) => item.label === 'File');
 
   if (fileMenu?.submenu) {
-    fileMenu.submenu.insert(
-      0,
-      new MenuItem({
-        label: 'New Chat',
-        accelerator: 'CmdOrCtrl+T',
-        click() {
-          const focusedWindow = BrowserWindow.getFocusedWindow();
-          if (focusedWindow) focusedWindow.webContents.send('set-view', '');
-        },
-      })
-    );
+    // Use a counter to track the actual insertion index
+    let menuIndex = 0;
 
-    fileMenu.submenu.insert(
-      1,
-      new MenuItem({
-        label: 'New Chat Window',
-        accelerator: process.platform === 'darwin' ? 'Cmd+N' : 'Ctrl+N',
-        click() {
-          ipcMain.emit('create-chat-window');
-        },
-      })
-    );
+    if (shortcuts.newChat) {
+      fileMenu.submenu.insert(
+        menuIndex++,
+        new MenuItem({
+          label: 'New Chat',
+          accelerator: shortcuts.newChat,
+          click() {
+            const focusedWindow = BrowserWindow.getFocusedWindow();
+            if (focusedWindow) focusedWindow.webContents.send('new-chat');
+          },
+        })
+      );
+    }
 
-    // Open goose to specific dir and set that as its working space
-    fileMenu.submenu.insert(
-      2,
-      new MenuItem({
-        label: 'Open Directory...',
-        accelerator: 'CmdOrCtrl+O',
-        click: () => openDirectoryDialog(),
-      })
-    );
+    if (shortcuts.newChatWindow) {
+      fileMenu.submenu.insert(
+        menuIndex++,
+        new MenuItem({
+          label: 'New Chat Window',
+          accelerator: shortcuts.newChatWindow,
+          click() {
+            ipcMain.emit('create-chat-window');
+          },
+        })
+      );
+    }
 
-    // Add Recent Files submenu
+    if (shortcuts.openDirectory) {
+      fileMenu.submenu.insert(
+        menuIndex++,
+        new MenuItem({
+          label: 'Open Directory...',
+          accelerator: shortcuts.openDirectory,
+          click: () => openDirectoryDialog(),
+        })
+      );
+    }
+
     const recentFilesSubmenu = buildRecentFilesMenu();
     if (recentFilesSubmenu.length > 0) {
       fileMenu.submenu.insert(
-        3,
+        menuIndex++,
         new MenuItem({
           label: 'Recent Directories',
           submenu: recentFilesSubmenu,
@@ -2120,20 +1978,31 @@ async function appMain() {
       );
     }
 
-    fileMenu.submenu.insert(4, new MenuItem({ type: 'separator' }));
+    fileMenu.submenu.insert(menuIndex++, new MenuItem({ type: 'separator' }));
 
-    // The Close Window item is here.
+    if (shortcuts.focusWindow) {
+      fileMenu.submenu.append(
+        new MenuItem({
+          label: 'Focus Goose Window',
+          accelerator: shortcuts.focusWindow,
+          click() {
+            focusWindow();
+          },
+        })
+      );
+    }
 
-    // Add menu item to tell the user about the keyboard shortcut
-    fileMenu.submenu.append(
-      new MenuItem({
-        label: 'Focus Goose Window',
-        accelerator: 'CmdOrCtrl+Alt+G',
-        click() {
-          focusWindow();
-        },
-      })
-    );
+    if (shortcuts.quickLauncher) {
+      fileMenu.submenu.append(
+        new MenuItem({
+          label: 'Quick Launcher',
+          accelerator: shortcuts.quickLauncher,
+          click() {
+            createLauncher();
+          },
+        })
+      );
+    }
   }
 
   if (menu) {
@@ -2154,25 +2023,44 @@ async function appMain() {
     }
 
     if (windowMenu.submenu) {
-      windowMenu.submenu.append(
+      if (shortcuts.alwaysOnTop) {
+        windowMenu.submenu.append(
+          new MenuItem({
+            label: 'Always on Top',
+            type: 'checkbox',
+            accelerator: shortcuts.alwaysOnTop,
+            click(menuItem) {
+              const focusedWindow = BrowserWindow.getFocusedWindow();
+              if (focusedWindow) {
+                const isAlwaysOnTop = menuItem.checked;
+
+                if (process.platform === 'darwin') {
+                  focusedWindow.setAlwaysOnTop(isAlwaysOnTop, 'floating');
+                } else {
+                  focusedWindow.setAlwaysOnTop(isAlwaysOnTop);
+                }
+
+                console.log(
+                  `[Main] Set always-on-top to ${isAlwaysOnTop} for window ${focusedWindow.id}`
+                );
+              }
+            },
+          })
+        );
+      }
+    }
+
+    const viewMenu = menu.items.find((item) => item.label === 'View');
+    if (viewMenu?.submenu && shortcuts.toggleNavigation) {
+      viewMenu.submenu.append(new MenuItem({ type: 'separator' }));
+      viewMenu.submenu.append(
         new MenuItem({
-          label: 'Always on Top',
-          type: 'checkbox',
-          accelerator: process.platform === 'darwin' ? 'Cmd+Shift+T' : 'Ctrl+Shift+T',
-          click(menuItem) {
+          label: 'Toggle Navigation',
+          accelerator: shortcuts.toggleNavigation,
+          click() {
             const focusedWindow = BrowserWindow.getFocusedWindow();
             if (focusedWindow) {
-              const isAlwaysOnTop = menuItem.checked;
-
-              if (process.platform === 'darwin') {
-                focusedWindow.setAlwaysOnTop(isAlwaysOnTop, 'floating');
-              } else {
-                focusedWindow.setAlwaysOnTop(isAlwaysOnTop);
-              }
-
-              console.log(
-                `[Main] Set always-on-top to ${isAlwaysOnTop} for window ${focusedWindow.id}`
-              );
+              focusedWindow.webContents.send('toggle-navigation');
             }
           },
         })
@@ -2232,27 +2120,43 @@ async function appMain() {
     }
   });
 
-  ipcMain.on(
-    'create-chat-window',
-    (_, query, dir, version, resumeSessionId, viewType, recipeId) => {
-      if (!dir?.trim()) {
-        const recentDirs = loadRecentDirs();
-        dir = recentDirs.length > 0 ? recentDirs[0] : undefined;
-      }
+  ipcMain.on('create-chat-window', (event, options = {}) => {
+    const { query, dir, resumeSessionId, viewType, recipeId } = options;
 
-      createChat(
-        app,
-        query,
-        dir,
-        version,
-        resumeSessionId,
-        viewType,
-        undefined,
-        undefined,
-        recipeId
-      );
+    let resolvedDir = dir;
+    if (!resolvedDir?.trim()) {
+      const recentDirs = loadRecentDirs();
+      resolvedDir = recentDirs.length > 0 ? recentDirs[0] : undefined;
     }
-  );
+
+    const isFromLauncher = query && !resumeSessionId && !viewType && !recipeId;
+
+    if (isFromLauncher) {
+      const senderWindow = BrowserWindow.fromWebContents(event.sender);
+      const launcherWindowId = senderWindow?.id;
+      const allWindows = BrowserWindow.getAllWindows();
+
+      const existingWindows = allWindows.filter(
+        (win) => !win.isDestroyed() && win.id !== launcherWindowId
+      );
+
+      if (existingWindows.length > 0) {
+        const targetWindow = existingWindows[0];
+        targetWindow.show();
+        targetWindow.focus();
+        targetWindow.webContents.send('set-initial-message', query);
+        return;
+      }
+    }
+
+    createChat(app, {
+      initialMessage: query,
+      dir: resolvedDir,
+      resumeSessionId,
+      viewType,
+      recipeId,
+    });
+  });
 
   ipcMain.on('close-window', (event) => {
     const window = BrowserWindow.fromWebContents(event.sender);
@@ -2359,8 +2263,8 @@ async function appMain() {
       // Validate URL
       const parsedUrl = new URL(url);
 
-      // Only allow http and https protocols
-      if (!['http:', 'https:'].includes(parsedUrl.protocol)) {
+      // Only allow http and https protocols for fetching web content
+      if (!WEB_PROTOCOLS.includes(parsedUrl.protocol)) {
         throw new Error('Invalid URL protocol. Only HTTP and HTTPS are allowed.');
       }
 
@@ -2398,8 +2302,8 @@ async function appMain() {
       // Validate URL
       const parsedUrl = new URL(url);
 
-      // Only allow http and https protocols
-      if (!['http:', 'https:'].includes(parsedUrl.protocol)) {
+      // Only allow http and https protocols for browser URLs
+      if (!WEB_PROTOCOLS.includes(parsedUrl.protocol)) {
         console.error('Invalid URL protocol. Only HTTP and HTTPS are allowed.');
         return;
       }
@@ -2452,14 +2356,12 @@ async function appMain() {
         throw new Error('No client found for launching window');
       }
 
-      const currentUrl = launchingWindow.webContents.getURL();
-      const baseUrl = new URL(currentUrl).origin;
-
       const appWindow = new BrowserWindow({
-        title: gooseApp.name,
+        title: formatAppName(gooseApp.name),
         width: gooseApp.width ?? 800,
         height: gooseApp.height ?? 600,
         resizable: gooseApp.resizable ?? true,
+        useContentSize: true,
         webPreferences: {
           preload: path.join(__dirname, 'preload.js'),
           nodeIntegration: false,
@@ -2470,24 +2372,67 @@ async function appMain() {
       });
 
       goosedClients.set(appWindow.id, launchingClient);
+      appWindows.set(gooseApp.name, appWindow);
 
       appWindow.on('close', () => {
         goosedClients.delete(appWindow.id);
+        appWindows.delete(gooseApp.name);
       });
 
       const workingDir = app.getPath('home');
-      const extensionName = gooseApp.mcpServer ?? '';
-      const standaloneUrl =
-        `${baseUrl}/#/standalone-app?` +
-        `resourceUri=${encodeURIComponent(gooseApp.uri)}` +
-        `&extensionName=${encodeURIComponent(extensionName)}` +
-        `&appName=${encodeURIComponent(gooseApp.name)}` +
-        `&workingDir=${encodeURIComponent(workingDir)}`;
+      const extensionName = gooseApp.mcpServers?.[0] ?? '';
 
-      await appWindow.loadURL(standaloneUrl);
+      const url = getAppUrl();
+
+      const searchParams = new URLSearchParams();
+      searchParams.set('resourceUri', gooseApp.uri);
+      searchParams.set('extensionName', extensionName);
+      searchParams.set('appName', gooseApp.name);
+      searchParams.set('workingDir', workingDir);
+
+      url.hash = `/standalone-app?${searchParams.toString()}`;
+      await appWindow.loadURL(formatUrl(url));
       appWindow.show();
     } catch (error) {
       console.error('Failed to launch app:', error);
+      throw error;
+    }
+  });
+
+  ipcMain.handle('refresh-app', async (_event, gooseApp: GooseApp) => {
+    try {
+      const appWindow = appWindows.get(gooseApp.name);
+      if (!appWindow || appWindow.isDestroyed()) {
+        console.log(`App window for '${gooseApp.name}' not found or destroyed, skipping refresh`);
+        return;
+      }
+
+      // Bring to front first
+      if (appWindow.isMinimized()) {
+        appWindow.restore();
+      }
+      appWindow.show();
+      appWindow.focus();
+
+      // Then reload
+      await appWindow.webContents.reload();
+    } catch (error) {
+      console.error('Failed to refresh app:', error);
+      throw error;
+    }
+  });
+
+  ipcMain.handle('close-app', async (_event, appName: string) => {
+    try {
+      const appWindow = appWindows.get(appName);
+      if (!appWindow || appWindow.isDestroyed()) {
+        console.log(`App window for '${appName}' not found or destroyed, skipping close`);
+        return;
+      }
+
+      appWindow.close();
+    } catch (error) {
+      console.error('Failed to close app:', error);
       throw error;
     }
   });
@@ -2548,54 +2493,7 @@ app.on('will-quit', async () => {
   }
   windowPowerSaveBlockers.clear();
 
-  // Unregister all shortcuts when quitting
   globalShortcut.unregisterAll();
-
-  try {
-    await fs.access(gooseTempDir); // Check if directory exists to avoid error on fs.rm if it doesn't
-
-    // First, check for any symlinks in the directory and refuse to delete them
-    let hasSymlinks = false;
-    try {
-      const files = await fs.readdir(gooseTempDir);
-      for (const file of files) {
-        const filePath = path.join(gooseTempDir, file);
-        const stats = await fs.lstat(filePath);
-        if (stats.isSymbolicLink()) {
-          console.warn(`[Main] Found symlink in temp directory: ${filePath}. Skipping deletion.`);
-          hasSymlinks = true;
-          // Delete the individual file but leave the symlink
-          continue;
-        }
-
-        // Delete regular files individually
-        if (stats.isFile()) {
-          await fs.unlink(filePath);
-        }
-      }
-
-      // If no symlinks were found, it's safe to remove the directory
-      if (!hasSymlinks) {
-        await fs.rm(gooseTempDir, { recursive: true, force: true });
-        console.log('[Main] Pasted images temp directory cleaned up successfully.');
-      } else {
-        console.log(
-          '[Main] Cleaned up files in temp directory but left directory intact due to symlinks.'
-        );
-      }
-    } catch (err) {
-      console.error('[Main] Error while cleaning up temp directory contents:', err);
-    }
-  } catch (error) {
-    if (error && typeof error === 'object' && 'code' in error && error.code === 'ENOENT') {
-      console.log('[Main] Temp directory did not exist during "will-quit", no cleanup needed.');
-    } else {
-      console.error(
-        '[Main] Failed to clean up pasted images temp directory during "will-quit":',
-        error
-      );
-    }
-  }
 });
 
 app.on('window-all-closed', () => {

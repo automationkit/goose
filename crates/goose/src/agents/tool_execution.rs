@@ -88,10 +88,11 @@ impl Agent {
                         // Log user decision if this was a security alert
                         if let Some(finding_id) = get_security_finding_id_from_results(&request.id, inspection_results) {
                             tracing::info!(
-                                counter.goose.prompt_injection_user_decisions = 1,
+                                monotonic_counter.goose.prompt_injection_user_decisions = 1,
                                 decision = ?confirmation.permission,
                                 finding_id = %finding_id,
-                                "User security decision"
+                                tool_request_id = %request.id,
+                                "Prompt injection detection: user decision on command injection finding"
                             );
                         }
 

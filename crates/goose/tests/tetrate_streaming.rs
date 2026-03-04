@@ -15,7 +15,8 @@ mod tetrate_streaming_tests {
 
     async fn create_test_provider() -> Result<TetrateProvider> {
         // Create a test provider with the default model
-        let model_config = ModelConfig::new("claude-3-5-sonnet-latest")?;
+        let model_config =
+            ModelConfig::new("claude-3-5-sonnet-latest")?.with_canonical_limits("tetrate");
         TetrateProvider::from_env(model_config).await
     }
 
@@ -26,9 +27,12 @@ mod tetrate_streaming_tests {
         let provider = create_test_provider().await?;
 
         let messages = vec![Message::user().with_text("Count from 1 to 5, one number at a time.")];
+        let model_config = provider.get_model_config();
 
         let mut stream = provider
             .stream(
+                &model_config,
+                "test-session-id",
                 "You are a helpful assistant that counts numbers.",
                 &messages,
                 &[],
@@ -97,9 +101,12 @@ mod tetrate_streaming_tests {
         );
 
         let messages = vec![Message::user().with_text("What's the weather in San Francisco?")];
+        let model_config = provider.get_model_config();
 
         let mut stream = provider
             .stream(
+                &model_config,
+                "test-session-id",
                 "You are a helpful assistant with access to weather information.",
                 &messages,
                 &[weather_tool],
@@ -144,9 +151,16 @@ mod tetrate_streaming_tests {
 
         // This might result in a very short or empty response
         let messages = vec![Message::user().with_text("")];
+        let model_config = provider.get_model_config();
 
         let mut stream = provider
-            .stream("You are a helpful assistant.", &messages, &[])
+            .stream(
+                &model_config,
+                "test-session-id",
+                "You are a helpful assistant.",
+                &messages,
+                &[],
+            )
             .await?;
 
         let mut chunk_count = 0;
@@ -174,9 +188,12 @@ mod tetrate_streaming_tests {
         let messages = vec![Message::user().with_text(
             "Write a detailed 3-paragraph essay about the importance of streaming in modern APIs.",
         )];
+        let model_config = provider.get_model_config();
 
         let mut stream = provider
             .stream(
+                &model_config,
+                "test-session-id",
                 "You are a helpful assistant that writes detailed essays.",
                 &messages,
                 &[],
@@ -229,13 +246,21 @@ mod tetrate_streaming_tests {
         // Test with invalid API key to ensure error handling works
         std::env::set_var("TETRATE_API_KEY", "invalid-key-for-testing");
 
-        let model_config = ModelConfig::new("claude-3-5-sonnet-latest")?;
+        let model_config =
+            ModelConfig::new("claude-3-5-sonnet-latest")?.with_canonical_limits("tetrate");
         let provider = TetrateProvider::from_env(model_config).await?;
 
         let messages = vec![Message::user().with_text("Hello")];
+        let model_config = provider.get_model_config();
 
         let result = provider
-            .stream("You are a helpful assistant.", &messages, &[])
+            .stream(
+                &model_config,
+                "test-session-id",
+                "You are a helpful assistant.",
+                &messages,
+                &[],
+            )
             .await;
 
         // We expect this to fail with an authentication error
@@ -256,13 +281,26 @@ mod tetrate_streaming_tests {
         // Create multiple concurrent streams
         let messages1 = vec![Message::user().with_text("Say 'Stream 1'")];
         let messages2 = vec![Message::user().with_text("Say 'Stream 2'")];
+        let model_config = provider.get_model_config();
 
         let stream1 = provider
-            .stream("You are a helpful assistant.", &messages1, &[])
+            .stream(
+                &model_config,
+                "test-session-id",
+                "You are a helpful assistant.",
+                &messages1,
+                &[],
+            )
             .await?;
 
         let stream2 = provider
-            .stream("You are a helpful assistant.", &messages2, &[])
+            .stream(
+                &model_config,
+                "test-session-id",
+                "You are a helpful assistant.",
+                &messages2,
+                &[],
+            )
             .await?;
 
         // Process both streams concurrently

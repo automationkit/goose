@@ -1,3 +1,4 @@
+import { AppEvents } from '../constants/events';
 /**
  * Hub Component
  *
@@ -28,6 +29,7 @@ import {
 import { getInitialWorkingDir } from '../utils/workingDir';
 import { createSession } from '../sessions';
 import LoadingGoose from './LoadingGoose';
+import { UserInput } from '../types/message';
 
 export default function Hub({
   setView,
@@ -38,11 +40,9 @@ export default function Hub({
   const [workingDir, setWorkingDir] = useState(getInitialWorkingDir());
   const [isCreatingSession, setIsCreatingSession] = useState(false);
 
-  const handleSubmit = async (e: React.FormEvent) => {
-    const customEvent = e as unknown as CustomEvent;
-    const combinedTextFromInput = customEvent.detail?.value || '';
-
-    if (combinedTextFromInput.trim() && !isCreatingSession) {
+  const handleSubmit = async (input: UserInput) => {
+    const { msg: userMessage, images } = input;
+    if ((images.length > 0 || userMessage.trim()) && !isCreatingSession) {
       const extensionConfigs = getExtensionConfigsWithOverrides(extensionsList);
       clearExtensionOverrides();
       setIsCreatingSession(true);
@@ -53,23 +53,28 @@ export default function Hub({
           allExtensions: extensionConfigs.length > 0 ? undefined : extensionsList,
         });
 
+        window.dispatchEvent(new CustomEvent(AppEvents.SESSION_CREATED));
+        window.dispatchEvent(
+          new CustomEvent(AppEvents.ADD_ACTIVE_SESSION, {
+            detail: { sessionId: session.id, initialMessage: { msg: userMessage, images } },
+          })
+        );
+
         setView('pair', {
           disableAnimation: true,
           resumeSessionId: session.id,
-          initialMessage: combinedTextFromInput,
+          initialMessage: { msg: userMessage, images },
         });
       } catch (error) {
         console.error('Failed to create session:', error);
         setIsCreatingSession(false);
       }
-
-      e.preventDefault();
     }
   };
 
   return (
-    <div className="flex flex-col h-full bg-background-muted">
-      <div className="flex-1 flex flex-col mb-0.5 relative">
+    <div className="flex flex-col h-full min-h-0 bg-background-secondary">
+      <div className="flex-1 flex flex-col min-h-[45vh] overflow-hidden mb-0.5 relative">
         <SessionInsights />
         {isCreatingSession && (
           <div className="absolute bottom-1 left-4 z-20 pointer-events-none">
@@ -78,24 +83,26 @@ export default function Hub({
         )}
       </div>
 
-      <ChatInput
-        sessionId={null}
-        handleSubmit={handleSubmit}
-        chatState={isCreatingSession ? ChatState.LoadingConversation : ChatState.Idle}
-        onStop={() => {}}
-        initialValue=""
-        setView={setView}
-        totalTokens={0}
-        accumulatedInputTokens={0}
-        accumulatedOutputTokens={0}
-        droppedFiles={[]}
-        onFilesProcessed={() => {}}
-        messages={[]}
-        disableAnimation={false}
-        sessionCosts={undefined}
-        toolCount={0}
-        onWorkingDirChange={setWorkingDir}
-      />
+      <div className="flex-shrink-0 max-h-[50vh] min-h-0 overflow-hidden flex flex-col">
+        <ChatInput
+          sessionId={null}
+          handleSubmit={handleSubmit}
+          chatState={isCreatingSession ? ChatState.LoadingConversation : ChatState.Idle}
+          onStop={() => {}}
+          initialValue=""
+          setView={setView}
+          totalTokens={0}
+          accumulatedInputTokens={0}
+          accumulatedOutputTokens={0}
+          droppedFiles={[]}
+          onFilesProcessed={() => {}}
+          messages={[]}
+          disableAnimation={false}
+          sessionCosts={undefined}
+          toolCount={0}
+          onWorkingDirChange={setWorkingDir}
+        />
+      </div>
     </div>
   );
 }

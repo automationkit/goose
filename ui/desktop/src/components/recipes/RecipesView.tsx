@@ -32,7 +32,7 @@ import {
 } from '../../api';
 import ImportRecipeForm, { ImportRecipeButton } from './ImportRecipeForm';
 import CreateEditRecipeModal from './CreateEditRecipeModal';
-import { generateDeepLink, Recipe } from '../../recipe';
+import { generateDeepLink } from '../../recipe';
 import { useNavigation } from '../../hooks/useNavigation';
 import { CronPicker } from '../schedule/CronPicker';
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from '../ui/dialog';
@@ -57,6 +57,8 @@ import {
   DropdownMenuSeparator,
 } from '../ui/dropdown-menu';
 import { getSearchShortcutText } from '../../utils/keyboardShortcuts';
+import { errorMessage } from '../../utils/conversionUtils';
+import { AppEvents } from '../../constants/events';
 
 export default function RecipesView() {
   const setView = useNavigation();
@@ -130,46 +132,49 @@ export default function RecipesView() {
       const recipeManifestResponses = await listSavedRecipes();
       setSavedRecipes(recipeManifestResponses);
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to load recipes');
+      setError(errorMessage(err, 'Failed to load recipes'));
       console.error('Failed to load saved recipes:', err);
     } finally {
       setLoading(false);
     }
   };
 
-  const handleStartRecipeChat = async (recipe: Recipe, _recipeId: string) => {
+  const handleStartRecipeChat = async (recipeId: string) => {
     try {
       const newAgent = await startAgent({
         body: {
           working_dir: getInitialWorkingDir(),
-          recipe,
+          recipe_id: recipeId,
         },
         throwOnError: true,
       });
       const session = newAgent.data;
       trackRecipeStarted(true, undefined, false);
+
+      window.dispatchEvent(new CustomEvent(AppEvents.SESSION_CREATED, { detail: { session } }));
+
       setView('pair', {
         disableAnimation: true,
         resumeSessionId: session.id,
+        initialMessage: session.recipe?.prompt
+          ? { msg: session.recipe.prompt, images: [] }
+          : undefined,
       });
     } catch (error) {
       console.error('Failed to load recipe:', error);
-      const errorMsg = error instanceof Error ? error.message : 'Failed to load recipe';
+      const errorMsg = errorMessage(error, 'Failed to load recipe');
       trackRecipeStarted(false, getErrorType(error), false);
       setError(errorMsg);
     }
   };
 
-  const handleStartRecipeChatInNewWindow = (recipeId: string) => {
+  const handleStartRecipeChatInNewWindow = async (recipeId: string) => {
     try {
-      window.electron.createChatWindow(
-        undefined,
-        getInitialWorkingDir(),
-        undefined,
-        undefined,
-        'pair',
-        recipeId
-      );
+      window.electron.createChatWindow({
+        dir: getInitialWorkingDir(),
+        viewType: 'pair',
+        recipeId,
+      });
       trackRecipeStarted(true, undefined, true);
     } catch (error) {
       console.error('Failed to open recipe in new window:', error);
@@ -201,7 +206,7 @@ export default function RecipesView() {
       });
     } catch (err) {
       console.error('Failed to delete recipe:', err);
-      const errorMsg = err instanceof Error ? err.message : 'Failed to delete recipe';
+      const errorMsg = errorMessage(err, 'Failed to delete recipe');
       trackRecipeDeleted(false, getErrorType(err));
       setError(errorMsg);
     }
@@ -341,7 +346,7 @@ export default function RecipesView() {
       await loadSavedRecipes();
     } catch (error) {
       console.error('Failed to save schedule:', error);
-      const errorMsg = error instanceof Error ? error.message : 'Failed to save schedule';
+      const errorMsg = errorMessage(error, 'Failed to save schedule');
       trackRecipeScheduled(false, action, getErrorType(error));
       setError(errorMsg);
     }
@@ -369,7 +374,7 @@ export default function RecipesView() {
       await loadSavedRecipes();
     } catch (error) {
       console.error('Failed to remove schedule:', error);
-      const errorMsg = error instanceof Error ? error.message : 'Failed to remove schedule';
+      const errorMsg = errorMessage(error, 'Failed to remove schedule');
       trackRecipeScheduled(false, 'remove', getErrorType(error));
       setError(errorMsg);
     }
@@ -409,7 +414,7 @@ export default function RecipesView() {
       await loadSavedRecipes();
     } catch (error) {
       console.error('Failed to save slash command:', error);
-      const errorMsg = error instanceof Error ? error.message : 'Failed to save slash command';
+      const errorMsg = errorMessage(error, 'Failed to save slash command');
       trackRecipeSlashCommandSet(false, action, getErrorType(error));
       setError(errorMsg);
     }
@@ -437,7 +442,7 @@ export default function RecipesView() {
       await loadSavedRecipes();
     } catch (error) {
       console.error('Failed to remove slash command:', error);
-      const errorMsg = error instanceof Error ? error.message : 'Failed to remove slash command';
+      const errorMsg = errorMessage(error, 'Failed to remove slash command');
       trackRecipeSlashCommandSet(false, 'remove', getErrorType(error));
       setError(errorMsg);
     }
@@ -458,14 +463,14 @@ export default function RecipesView() {
   }: {
     recipeManifestResponse: RecipeManifest;
   }) => (
-    <Card className="py-2 px-4 mb-2 bg-background-default border-none hover:bg-background-muted transition-all duration-150">
+    <Card className="py-2 px-4 mb-2 bg-background-primary border-none hover:bg-background-secondary transition-all duration-150">
       <div className="flex justify-between items-start gap-4">
         <div className="min-w-0 flex-1">
           <div className="flex items-center gap-2 mb-1">
             <h3 className="text-base truncate max-w-[50vw]">{recipe.title}</h3>
           </div>
-          <p className="text-text-muted text-sm mb-2 line-clamp-2">{recipe.description}</p>
-          <div className="flex flex-col gap-1 text-xs text-text-muted">
+          <p className="text-text-secondary text-sm mb-2 line-clamp-2">{recipe.description}</p>
+          <div className="flex flex-col gap-1 text-xs text-text-secondary">
             <div className="flex items-center">
               <Calendar className="w-3 h-3 mr-1" />
               {convertToLocaleDateString(lastModified)}
@@ -503,9 +508,9 @@ export default function RecipesView() {
 
         <div className="flex items-center gap-2 shrink-0">
           <Button
-            onClick={(e) => {
+            onClick={async (e) => {
               e.stopPropagation();
-              handleStartRecipeChat(recipe, recipeManifestResponse.id);
+              await handleStartRecipeChat(recipeManifestResponse.id);
             }}
             size="sm"
             className="h-8 w-8 p-0"
@@ -514,9 +519,9 @@ export default function RecipesView() {
             <Play className="w-4 h-4" />
           </Button>
           <Button
-            onClick={(e) => {
+            onClick={async (e) => {
               e.stopPropagation();
-              handleStartRecipeChatInNewWindow(recipeManifestResponse.id);
+              await handleStartRecipeChatInNewWindow(recipeManifestResponse.id);
             }}
             variant="outline"
             size="sm"
@@ -526,9 +531,9 @@ export default function RecipesView() {
             <ExternalLink className="w-4 h-4" />
           </Button>
           <Button
-            onClick={(e) => {
+            onClick={async (e) => {
               e.stopPropagation();
-              handleEditRecipe(recipeManifestResponse);
+              await handleEditRecipe(recipeManifestResponse);
             }}
             variant="outline"
             size="sm"
@@ -595,7 +600,7 @@ export default function RecipesView() {
   );
 
   const RecipeSkeleton = () => (
-    <Card className="p-2 mb-2 bg-background-default">
+    <Card className="p-2 mb-2 bg-background-primary">
       <div className="flex justify-between items-start gap-4">
         <div className="min-w-0 flex-1">
           <Skeleton className="h-5 w-3/4 mb-2" />
@@ -631,7 +636,7 @@ export default function RecipesView() {
 
     if (error) {
       return (
-        <div className="flex flex-col items-center justify-center h-full text-text-muted">
+        <div className="flex flex-col items-center justify-center h-full text-text-secondary">
           <AlertCircle className="h-12 w-12 text-red-500 mb-4" />
           <p className="text-lg mb-2">Error Loading Recipes</p>
           <p className="text-sm text-center mb-4">{error}</p>
@@ -646,14 +651,14 @@ export default function RecipesView() {
       return (
         <div className="flex flex-col justify-center pt-2 h-full">
           <p className="text-lg">No saved recipes</p>
-          <p className="text-sm text-text-muted">Recipe saved from chats will show up here.</p>
+          <p className="text-sm text-text-secondary">Recipe saved from chats will show up here.</p>
         </div>
       );
     }
 
     if (filteredRecipes.length === 0 && searchTerm) {
       return (
-        <div className="flex flex-col items-center justify-center h-full text-text-muted mt-4">
+        <div className="flex flex-col items-center justify-center h-full text-text-secondary mt-4">
           <FileText className="h-12 w-12 mb-4" />
           <p className="text-lg mb-2">No matching recipes found</p>
           <p className="text-sm">Try adjusting your search terms</p>
@@ -677,7 +682,7 @@ export default function RecipesView() {
     <>
       <MainPanelLayout>
         <div className="flex-1 flex flex-col min-h-0">
-          <div className="bg-background-default px-8 pb-8 pt-16">
+          <div className="bg-background-primary px-8 pb-8 pt-16">
             <div className="flex flex-col page-transition">
               <div className="flex justify-between items-center mb-1">
                 <h1 className="text-4xl font-light">Recipes</h1>
@@ -694,7 +699,7 @@ export default function RecipesView() {
                   <ImportRecipeButton onClick={() => setShowImportDialog(true)} />
                 </div>
               </div>
-              <p className="text-sm text-text-muted mb-1">
+              <p className="text-sm text-text-secondary mb-1">
                 View and manage your saved recipes to quickly start new sessions with predefined
                 configurations. {getSearchShortcutText()} to search.
               </p>

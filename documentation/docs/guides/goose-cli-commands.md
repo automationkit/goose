@@ -5,6 +5,9 @@ sidebar_label: CLI Commands
 toc_max_heading_level: 4
 ---
 
+import Tabs from '@theme/Tabs';
+import TabItem from '@theme/TabItem';
+
 goose provides a command-line interface (CLI) with several commands for managing sessions, configurations and extensions. This guide covers all available CLI commands and interactive session features.
 
 ## Flag Naming Conventions
@@ -41,6 +44,10 @@ Configure goose settings - providers, extensions, etc.
 ```bash
 goose configure
 ```
+
+:::tip Type to Filter
+When selecting from menus in `goose configure`, start typing to filter options in real-time. This works for lists of providers, extensions, and tools.
+:::
 
 ---
 
@@ -88,6 +95,87 @@ goose update --reconfigure
 
 ---
 
+#### completion
+Generate shell-specific scripts to enable tab completion of goose commands, subcommands, and options. The script is printed to stdout, so you need to redirect it to the appropriate location for your shell and then reload or source your shell configuration.
+
+Once installed, you can:
+- Press Tab to see available commands and subcommands
+- Complete command names and flags automatically
+- Discover options without checking `--help`
+
+**Arguments:**
+- **`<SHELL>`**: The shell to generate completions for. Supported shells: `bash`, `elvish`, `fish`, `powershell`, `zsh`
+
+**Usage:**
+```bash
+# Generate completion script for your shell (outputs to stdout)
+goose completion bash
+goose completion zsh
+goose completion fish
+```
+
+**Installation by Shell:**
+
+<Tabs groupId="shells">
+<TabItem value="zsh" label="Zsh" default>
+
+Add this line to your `~/.zshrc`:
+
+```bash
+eval "$(goose completion zsh)"
+```
+
+Then reload your shell:
+```bash
+source ~/.zshrc
+```
+
+</TabItem>
+<TabItem value="bash" label="Bash">
+
+Add this line to your `~/.bashrc` or `~/.bash_profile`:
+
+```bash
+eval "$(goose completion bash)"
+```
+
+Then reload your shell:
+```bash
+source ~/.bashrc
+```
+
+</TabItem>
+<TabItem value="fish" label="Fish">
+
+```bash
+goose completion fish > ~/.config/fish/completions/goose.fish
+```
+
+Then restart your terminal or run `exec fish`.
+
+</TabItem>
+<TabItem value="powershell" label="PowerShell">
+
+Add this line to your PowerShell profile:
+
+```powershell
+goose completion powershell | Out-String | Invoke-Expression
+```
+
+Then reload your profile:
+```powershell
+. $PROFILE
+```
+
+</TabItem>
+</Tabs>
+
+:::tip Testing
+After installing and reloading your shell, test completion by typing `goose ` and pressing Tab to see available commands, or `goose session --` and Tab to see available options.
+:::
+
+---
+
 ### Session Management
 
 :::info Session Storage Migration
@@ -103,7 +191,9 @@ Start or resume interactive chat sessions.
 - **`-n, --name <name>`**: Give the session a name
 - **`--path <path>`**: Legacy parameter for specifying session by file path
 - **`-r, --resume`**: Resume a previous session
+- **`--fork`**: Create a new duplicate session with copied history. Must be used with `--resume`. Provide `--name` or `--session-id` to fork a specific session. Otherwise, forks the most recent session.
 - **`--history`**: Show previous messages when resuming a session
+- **`--container <container_id>`**: Run extensions inside a [Docker container](/docs/tutorials/goose-in-docker#running-extensions-in-docker-containers).
 - **`--debug`**: Enable debug mode to output complete tool responses, detailed parameter values, and full file paths
 - **`--max-tool-repetitions <NUMBER>`**: Set the maximum number of times the same tool can be called consecutively with identical parameters. Helps prevent infinite loops.
 - **`--max-turns <NUMBER>`**: Set the maximum number of turns allowed without user input (default: 1000)
@@ -123,6 +213,12 @@ goose session --resume -n my-project
 goose session --resume --session-id 20251108_2
 goose session --resume --path ./session.json    # exported session
 goose session --resume --path ./session.jsonl   # legacy session storage
+
+# Fork a specific session by name
+goose session --resume --fork --name my-project
+
+# Fork the most recent session and show message history
+goose session --resume --fork --history
 
 # Start with extensions
 goose session --with-extension "npx -y @modelcontextprotocol/server-memory"
@@ -297,6 +393,7 @@ Execute commands from an instruction file or stdin. Check out the [full guide](/
 - **`-n, --name <name>`**: Name for this run session (e.g. `daily-tasks`)
 - **`-r, --resume`**: Resume from a previous run
 - **`--path <PATH>`**: Path for this run session (e.g. `./playground.jsonl`). Used for legacy file-based session storage.
+- **`--container <container_id>`**: Run extensions [inside a Docker container](/docs/tutorials/goose-in-docker#running-extensions-in-docker-containers).
 - **`--no-session`**: Run goose commands without creating or storing a session file
 
 **Extension Options:**
@@ -581,6 +678,7 @@ Once you're in an interactive session (via `goose session` or `goose run --inter
 - **`/prompts [--extension <name>]`** - List all available prompts, optionally filtered by extension
 - **`/recipe [filepath]`** - Generate a recipe from the current conversation and save it to the specified filepath (must end with .yaml). If no filepath is provided, it will be saved to ./recipe.yaml
 - **`/compact`** - Compact and summarize the current conversation to reduce context length while preserving key information
+- **`/r`** - Toggle full tool output display (show complete tool parameters without truncation)
 - **`/t`** - Toggle between `light`, `dark`, and `ansi` themes. [More info](#themes).
 - **`/t <name>`** - Set theme directly (light, dark, ansi)
 
@@ -620,6 +718,14 @@ The `/t` command controls the syntax highlighting theme for markdown content in 
 - The theme setting is saved to the [configuration file](/docs/guides/config-files) as `GOOSE_CLI_THEME` and persists between sessions
 - The saved configuration can be overridden for the session using the `GOOSE_CLI_THEME` [environment variable](/docs/guides/environment-variables#session-management)
 
+**Custom Syntax Highlighting:**
+
+You can customize the underlying syntax highlighting theme used for code blocks by setting:
+- `GOOSE_CLI_LIGHT_THEME` - Theme used when in light mode (default: "GitHub")
+- `GOOSE_CLI_DARK_THEME` - Theme used when in dark mode (default: "zenburn")
+
+These accept any [bat theme name](https://github.com/sharkdp/bat#adding-new-themes). Popular options include "Dracula", "Nord", "Solarized (light)", "Solarized (dark)", "OneHalfDark", and "Monokai Extended". Run `bat --list-themes` to see all available themes.
+
 :::info
 Syntax highlighting styles only affect the font, not the overall terminal interface. The `light` and `dark` themes have subtle differences in font color and weight.
 
@@ -646,12 +752,65 @@ goose session --name use-custom-theme
 ### Keyboard Shortcuts
 
 **Session Control:**
-- **`Ctrl+C`** - Interrupt the current request
-- **`Ctrl+J`** - Add a newline
+- **`Ctrl+C`** - Clear the current line if text is entered, interrupt the current request if processing, or exit the session if line is empty
+- **`Ctrl+J`** - Add a newline. Can customize the character via `GOOSE_CLI_NEWLINE_KEY` in the [config file](/docs/guides/config-files) (e.g. `GOOSE_CLI_NEWLINE_KEY: n`) or as an [environment variable](/docs/guides/environment-variables#session-management). Avoid "c" and common terminal shortcuts like "r", "w", "z".
 
 **Navigation:**
 - **`Cmd+Up/Down arrows`** - Navigate through command history
 - **`Ctrl+R`** - Interactive command history search (reverse search). [More info](#command-history-search).
+
+---
+
+### External Editor Mode
+
+For composing longer prompts or working with complex code snippets, you can configure goose to use your preferred text editor instead of CLI input. This replaces the standard CLI input and keyboard shortcuts for the entire session.
+
+**How it works:**
+1. goose opens your configured editor with a template file
+2. Type your prompt after the `# Your prompt:` heading (conversation history is shown below for context)
+3. Save the file and close/exit the editor to send your prompt to goose
+4. goose processes your prompt and reopens the editor with the response added to the conversation history
+5. Repeat steps 2-4 for each message in the conversation
+
+You can use any editor that accepts a file path argument, such as vim, nano, emacs, and VS Code.
+
+**Configuration:**
+
+<Tabs>
+  <TabItem value="envvar" label="Environment Variable" default>
+
+  Applies to the current session only.
+
+  ```bash
+  # For terminal editors like vim or nano
+  export GOOSE_PROMPT_EDITOR=vim
+
+  # Or for GUI editors like VS Code (use --wait flag)
+  export GOOSE_PROMPT_EDITOR="code --wait"
+  ```
+
+  </TabItem>
+  <TabItem value="config" label="Config File">
+
+  Persists across all sessions unless overridden by the environment variable.
+  
+  1. Navigate to the goose [configuration file](/docs/guides/config-files). For example, navigate to `~/.config/goose/config.yaml` on macOS.
+  2. Add `GOOSE_PROMPT_EDITOR` and set it to your preferred editor:
+  
+  ```yaml
+  # For terminal editors like vim or nano
+  GOOSE_PROMPT_EDITOR: vim
+
+  # Or for GUI editors like VS Code (use --wait flag)
+  GOOSE_PROMPT_EDITOR: code --wait
+  ```
+
+  </TabItem>
+</Tabs>
+
+**Using GUI Editors:**
+
+GUI editors require a `--wait` or equivalent flag to ensure goose waits for you to finish editing before continuing. Without this flag, the editor opens but goose immediately proceeds as if you're done. Terminal editors like vim and nano don't need this flag.
 
 ---
 

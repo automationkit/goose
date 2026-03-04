@@ -8,7 +8,6 @@ import {
   addExtension as apiAddExtension,
   removeExtension as apiRemoveExtension,
   providers,
-  getProviderModels as apiGetProviderModels,
 } from '../api';
 import { syncBundledExtensions } from './settings/extensions';
 import type {
@@ -41,7 +40,6 @@ interface ConfigContextType {
   removeExtension: (name: string) => Promise<void>;
   getProviders: (b: boolean) => Promise<ProviderDetails[]>;
   getExtensions: (b: boolean) => Promise<FixedExtensionEntry[]>;
-  getProviderModels: (providerName: string) => Promise<string[]>;
   disableAllExtensions: () => Promise<void>;
   enableBotExtensions: (extensions: ExtensionConfig[]) => Promise<void>;
 }
@@ -65,6 +63,10 @@ export const ConfigProvider: React.FC<ConfigProviderProps> = ({ children }) => {
   const [providersList, setProvidersList] = useState<ProviderDetails[]>([]);
   const [extensionsList, setExtensionsList] = useState<FixedExtensionEntry[]>([]);
   const [extensionWarnings, setExtensionWarnings] = useState<string[]>([]);
+
+  // Ref to access providersList in getProviders without recreating the callback
+  const providersListRef = React.useRef<ProviderDetails[]>(providersList);
+  providersListRef.current = providersList;
 
   const reloadConfig = useCallback(async () => {
     const response = await readAllConfig();
@@ -168,35 +170,19 @@ export const ConfigProvider: React.FC<ConfigProviderProps> = ({ children }) => {
     [addExtension, getExtensions]
   );
 
-  const getProviders = useCallback(
-    async (forceRefresh = false): Promise<ProviderDetails[]> => {
-      if (forceRefresh || providersList.length === 0) {
-        try {
-          const response = await providers();
-          const providersData = response.data || [];
-          setProvidersList(providersData);
-          return providersData;
-        } catch (error) {
-          console.error('Failed to fetch providers:', error);
-          return [];
-        }
+  const getProviders = useCallback(async (forceRefresh = false): Promise<ProviderDetails[]> => {
+    if (forceRefresh || providersListRef.current.length === 0) {
+      try {
+        const response = await providers();
+        const providersData = response.data || [];
+        setProvidersList(providersData);
+        return providersData;
+      } catch (error) {
+        console.error('Failed to fetch providers:', error);
+        return providersListRef.current;
       }
-      return providersList;
-    },
-    [providersList]
-  );
-
-  const getProviderModels = useCallback(async (providerName: string): Promise<string[]> => {
-    try {
-      const response = await apiGetProviderModels({
-        path: { name: providerName },
-        throwOnError: true,
-      });
-      return response.data || [];
-    } catch (error) {
-      console.error(`Failed to fetch models for provider ${providerName}:`, error);
-      return [];
     }
+    return providersListRef.current;
   }, []);
 
   useEffect(() => {
@@ -221,28 +207,24 @@ export const ConfigProvider: React.FC<ConfigProviderProps> = ({ children }) => {
         const extensionsResponse = await apiGetExtensions();
         let extensions = extensionsResponse.data?.extensions || [];
 
-        // If no bundled MCP extensions exist, seed config from bundled-extensions.json
-        // This ensures fresh installs get the default extensions (developer, computercontroller, etc.)
+        // Always sync bundled extensions from bundled-extensions.json
+        // This ensures:
+        // 1. Fresh installs get the default extensions (developer, computercontroller, etc.)
+        // 2. Existing users get NEW bundled extensions added in subsequent releases
+        // The syncBundledExtensions function skips extensions that already exist and are marked as bundled
         // Platform extensions (code_execution, todo, etc.) are handled by the backend
-        const hasBundledExtensions = extensions.some(
-          (ext) => ext.type === 'builtin' && 'bundled' in ext && ext.bundled
-        );
-
-        if (!hasBundledExtensions) {
-          console.log('No bundled extensions found, syncing from bundled-extensions.json');
-          const addExtensionForSync = async (
-            name: string,
-            config: ExtensionConfig,
-            enabled: boolean
-          ) => {
-            const query: ExtensionQuery = { name, config, enabled };
-            await apiAddExtension({ body: query });
-          };
-          await syncBundledExtensions(extensions, addExtensionForSync);
-          // Reload extensions after sync
-          const refreshedResponse = await apiGetExtensions();
-          extensions = refreshedResponse.data?.extensions || [];
-        }
+        const addExtensionForSync = async (
+          name: string,
+          config: ExtensionConfig,
+          enabled: boolean
+        ) => {
+          const query: ExtensionQuery = { name, config, enabled };
+          await apiAddExtension({ body: query });
+        };
+        await syncBundledExtensions(extensions, addExtensionForSync);
+        // Reload extensions after sync
+        const refreshedResponse = await apiGetExtensions();
+        extensions = refreshedResponse.data?.extensions || [];
 
         setExtensionsList(extensions);
         setExtensionWarnings(extensionsResponse.data?.warnings || []);
@@ -283,7 +265,6 @@ export const ConfigProvider: React.FC<ConfigProviderProps> = ({ children }) => {
       toggleExtension,
       getProviders,
       getExtensions,
-      getProviderModels,
       disableAllExtensions,
       enableBotExtensions,
     };
@@ -300,7 +281,6 @@ export const ConfigProvider: React.FC<ConfigProviderProps> = ({ children }) => {
     toggleExtension,
     getProviders,
     getExtensions,
-    getProviderModels,
     reloadConfig,
   ]);
 

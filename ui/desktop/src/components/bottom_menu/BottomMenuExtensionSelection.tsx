@@ -1,3 +1,4 @@
+import { AppEvents } from '../../constants/events';
 import { useCallback, useEffect, useMemo, useState, useRef } from 'react';
 import { Puzzle } from 'lucide-react';
 import { DropdownMenu, DropdownMenuContent, DropdownMenuTrigger } from '../ui/dropdown-menu';
@@ -27,23 +28,25 @@ export const BottomMenuExtensionSelection = ({ sessionId }: BottomMenuExtensionS
   const [pendingSort, setPendingSort] = useState(false);
   const [togglingExtension, setTogglingExtension] = useState<string | null>(null);
   const [refreshTrigger, setRefreshTrigger] = useState(0);
+  const [isSessionExtensionsLoaded, setIsSessionExtensionsLoaded] = useState(false);
   const sortTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const { extensionsList: allExtensions } = useConfig();
   const isHubView = !sessionId;
 
   useEffect(() => {
-    const handleSessionLoaded = () => {
-      setTimeout(() => {
-        setRefreshTrigger((prev) => prev + 1);
-      }, 500);
+    setIsSessionExtensionsLoaded(false);
+    setSessionExtensions([]);
+  }, [sessionId]);
+
+  useEffect(() => {
+    const handleExtensionsLoaded = () => {
+      setRefreshTrigger((prev) => prev + 1);
     };
 
-    window.addEventListener('session-created', handleSessionLoaded);
-    window.addEventListener('message-stream-finished', handleSessionLoaded);
+    window.addEventListener(AppEvents.SESSION_EXTENSIONS_LOADED, handleExtensionsLoaded);
 
     return () => {
-      window.removeEventListener('session-created', handleSessionLoaded);
-      window.removeEventListener('message-stream-finished', handleSessionLoaded);
+      window.removeEventListener(AppEvents.SESSION_EXTENSIONS_LOADED, handleExtensionsLoaded);
     };
   }, []);
 
@@ -55,8 +58,11 @@ export const BottomMenuExtensionSelection = ({ sessionId }: BottomMenuExtensionS
     };
   }, []);
 
-  // Fetch session-specific extensions or use global defaults
   useEffect(() => {
+    if (refreshTrigger === 0 && !isOpen) {
+      return;
+    }
+
     const fetchExtensions = async () => {
       if (!sessionId) {
         return;
@@ -69,9 +75,11 @@ export const BottomMenuExtensionSelection = ({ sessionId }: BottomMenuExtensionS
 
         if (response.data?.extensions) {
           setSessionExtensions(response.data.extensions);
+          setIsSessionExtensionsLoaded(true);
         }
       } catch (error) {
         console.error('Failed to fetch session extensions:', error);
+        setIsSessionExtensionsLoaded(true);
       }
     };
 
@@ -224,7 +232,7 @@ export const BottomMenuExtensionSelection = ({ sessionId }: BottomMenuExtensionS
     >
       <DropdownMenuTrigger asChild>
         <button
-          className="flex items-center cursor-pointer [&_svg]:size-4 text-text-default/70 hover:text-text-default hover:scale-100 hover:bg-transparent text-xs"
+          className={`flex items-center [&_svg]:size-4 text-text-primary/70 hover:text-text-primary hover:scale-100 hover:bg-transparent text-xs cursor-pointer ${allExtensions.length === 0 || (!isHubView && !isSessionExtensionsLoaded) ? 'invisible' : ''}`}
           title="manage extensions"
         >
           <Puzzle className="mr-1 h-4 w-4" />
@@ -248,7 +256,7 @@ export const BottomMenuExtensionSelection = ({ sessionId }: BottomMenuExtensionS
             className="h-8 text-sm"
             autoFocus
           />
-          <p className="text-xs text-text-default/60 mt-1.5">
+          <p className="text-xs text-text-primary/60 mt-1.5">
             {isHubView ? 'Extensions for new chats' : 'Extensions for this chat session'}
           </p>
         </div>
@@ -258,7 +266,7 @@ export const BottomMenuExtensionSelection = ({ sessionId }: BottomMenuExtensionS
           }`}
         >
           {sortedExtensions.length === 0 ? (
-            <div className="px-2 py-4 text-center text-sm text-text-default/70">
+            <div className="px-2 py-4 text-center text-sm text-text-primary/70">
               {searchQuery ? 'no extensions found' : 'no extensions available'}
             </div>
           ) : (
@@ -267,13 +275,13 @@ export const BottomMenuExtensionSelection = ({ sessionId }: BottomMenuExtensionS
               return (
                 <div
                   key={ext.name}
-                  className={`flex items-center justify-between px-2 py-2 hover:bg-background-hover transition-all duration-300 ${
+                  className={`flex items-center justify-between px-2 py-2 transition-all duration-300 ${
                     isToggling ? 'cursor-wait opacity-70' : 'cursor-pointer'
                   }`}
                   onClick={() => !isToggling && handleToggle(ext)}
                   title={ext.description || ext.name}
                 >
-                  <div className="text-sm font-medium text-text-default">
+                  <div className="text-sm font-medium text-text-primary">
                     {formatExtensionName(ext.name)}
                   </div>
                   <div onClick={(e) => e.stopPropagation()}>

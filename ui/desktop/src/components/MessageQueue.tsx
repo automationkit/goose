@@ -1,11 +1,13 @@
 import React, { useState } from 'react';
 import { X, Clock, Send, GripVertical, Zap, Sparkles, ChevronDown, ChevronUp } from 'lucide-react';
 import { Button } from './ui/button';
+import { ImageData } from '../types/message';
 
-interface QueuedMessage {
+export interface QueuedMessage {
   id: string;
   content: string;
   timestamp: number;
+  images: ImageData[];
 }
 
 interface MessageQueueProps {
@@ -131,7 +133,7 @@ export const MessageQueue: React.FC<MessageQueueProps> = ({
 
             {/* Queue count */}
             {remainingCount > 0 && (
-              <div className="flex items-center gap-1 text-xs text-muted-foreground bg-bgSubtle border border-borderSubtle px-2 py-1 rounded-full font-medium">
+              <div className="flex items-center gap-1 text-xs text-muted-foreground bg-background-secondary border border-border-primary px-2 py-1 rounded-full font-medium">
                 <span>+{remainingCount}</span>
               </div>
             )}

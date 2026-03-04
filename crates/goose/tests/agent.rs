@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use anyhow::Result;
 use futures::StreamExt;
-use goose::agents::{Agent, AgentEvent};
+use goose::agents::{Agent, AgentEvent, GoosePlatform};
 use goose::config::extensions::{set_extension, ExtensionEntry};
 
 #[cfg(test)]
@@ -128,6 +128,8 @@ mod tests {
                 permission_manager,
                 Some(mock_scheduler),
                 GooseMode::Auto,
+                false,
+                GoosePlatform::GooseCli,
             );
             let agent = Agent::with_config(config);
 
@@ -168,6 +170,8 @@ mod tests {
                 permission_manager,
                 Some(mock_scheduler),
                 GooseMode::Auto,
+                false,
+                GoosePlatform::GooseCli,
             );
             let agent = Agent::with_config(config);
 
@@ -221,6 +225,8 @@ mod tests {
                 permission_manager,
                 Some(mock_scheduler),
                 GooseMode::Auto,
+                false,
+                GoosePlatform::GooseCli,
             );
             let agent = Agent::with_config(config);
 
@@ -336,10 +342,13 @@ mod tests {
         use goose::agents::SessionConfig;
         use goose::conversation::message::{Message, MessageContent};
         use goose::model::ModelConfig;
-        use goose::providers::base::{Provider, ProviderMetadata, ProviderUsage, Usage};
+        use goose::providers::base::{
+            stream_from_single_message, MessageStream, Provider, ProviderDef, ProviderMetadata,
+            ProviderUsage, Usage,
+        };
         use goose::providers::errors::ProviderError;
         use goose::session::session_manager::SessionType;
-        use rmcp::model::{CallToolRequestParam, Tool};
+        use rmcp::model::{CallToolRequestParams, Tool};
         use rmcp::object;
         use std::path::PathBuf;
 
@@ -351,15 +360,41 @@ mod tests {
             }
         }
 
+        impl ProviderDef for MockToolProvider {
+            type Provider = Self;
+
+            fn metadata() -> ProviderMetadata {
+                ProviderMetadata {
+                    name: "mock".to_string(),
+                    display_name: "Mock Provider".to_string(),
+                    description: "Mock provider for testing".to_string(),
+                    default_model: "mock-model".to_string(),
+                    known_models: vec![],
+                    model_doc_link: "".to_string(),
+                    config_keys: vec![],
+                }
+            }
+
+            fn from_env(
+                _model: ModelConfig,
+                _extensions: Vec<goose::config::ExtensionConfig>,
+            ) -> futures::future::BoxFuture<'static, anyhow::Result<Self>> {
+                Box::pin(async { Ok(Self::new()) })
+            }
+        }
+
         #[async_trait]
         impl Provider for MockToolProvider {
-            async fn complete(
+            async fn stream(
                 &self,
+                _model_config: &ModelConfig,
+                _session_id: &str,
                 _system_prompt: &str,
                 _messages: &[Message],
                 _tools: &[Tool],
-            ) -> Result<(Message, ProviderUsage), ProviderError> {
-                let tool_call = CallToolRequestParam {
+            ) -> Result<MessageStream, ProviderError> {
+                let tool_call = CallToolRequestParams {
+                    meta: None,
                     task: None,
                     name: "test_tool".into(),
                     arguments: Some(object!({"param": "value"})),
@@ -371,34 +406,11 @@ mod tests {
                     Usage::new(Some(10), Some(5), Some(15)),
                 );
 
-                Ok((message, usage))
-            }
-
-            async fn complete_with_model(
-                &self,
-                _model_config: &ModelConfig,
-                system_prompt: &str,
-                messages: &[Message],
-                tools: &[Tool],
-            ) -> anyhow::Result<(Message, ProviderUsage), ProviderError> {
-                self.complete(system_prompt, messages, tools).await
+                Ok(stream_from_single_message(message, usage))
             }
 
             fn get_model_config(&self) -> ModelConfig {
                 ModelConfig::new("mock-model").unwrap()
-            }
-
-            fn metadata() -> ProviderMetadata {
-                ProviderMetadata {
-                    name: "mock".to_string(),
-                    display_name: "Mock Provider".to_string(),
-                    description: "Mock provider for testing".to_string(),
-                    default_model: "mock-model".to_string(),
-                    known_models: vec![],
-                    model_doc_link: "".to_string(),
-                    config_keys: vec![],
-                    allows_unlisted_models: false,
-                }
             }
 
             fn get_name(&self) -> &str {
@@ -488,7 +500,7 @@ mod tests {
     mod extension_manager_tests {
         use super::*;
         use goose::agents::extension::ExtensionConfig;
-        use goose::agents::extension_manager_extension::{
+        use goose::agents::platform_extensions::{
             MANAGE_EXTENSIONS_TOOL_NAME, SEARCH_AVAILABLE_EXTENSIONS_TOOL_NAME,
         };
         use goose::agents::AgentConfig;
@@ -496,7 +508,9 @@ mod tests {
         use goose::config::GooseMode;
         use goose::session::SessionManager;
 
-        async fn setup_agent_with_extension_manager() -> Agent {
+        async fn setup_agent_with_extension_manager() -> (Agent, String) {
+            use goose::session::session_manager::SessionType;
+
             // Add the TODO extension to the config so it can be discovered by search_available_extensions
             // Set it as disabled initially so tests can enable it
             let todo_extension_entry = ExtensionEntry {
@@ -506,6 +520,7 @@ mod tests {
                     description:
                         "Enable a todo list for goose so it can keep track of what it is doing"
                             .to_string(),
+                    display_name: Some("Todo".to_string()),
                     bundled: Some(true),
                     available_tools: vec![],
                 },
@@ -516,33 +531,46 @@ mod tests {
             let temp_dir = tempfile::tempdir().unwrap();
             let session_manager = Arc::new(SessionManager::new(temp_dir.path().to_path_buf()));
             let config = AgentConfig::new(
-                session_manager,
+                session_manager.clone(),
                 PermissionManager::instance(),
                 None,
                 GooseMode::Auto,
+                false,
+                GoosePlatform::GooseCli,
             );
 
             let agent = Agent::with_config(config);
+
+            let session = session_manager
+                .create_session(
+                    std::path::PathBuf::from("."),
+                    "Test Session".to_string(),
+                    SessionType::Hidden,
+                )
+                .await
+                .expect("Failed to create session");
+            let session_id = session.id;
 
             // Now add the extension manager platform extension
             let ext_config = ExtensionConfig::Platform {
                 name: "extensionmanager".to_string(),
                 description: "Extension Manager".to_string(),
+                display_name: Some("Extension Manager".to_string()),
                 bundled: Some(true),
                 available_tools: vec![],
             };
 
             agent
-                .add_extension(ext_config)
+                .add_extension(ext_config, &session_id)
                 .await
                 .expect("Failed to add extension manager");
-            agent
+            (agent, session_id)
         }
 
         #[tokio::test]
         async fn test_extension_manager_tools_available() {
-            let agent = setup_agent_with_extension_manager().await;
-            let tools = agent.list_tools("test-session-id", None).await;
+            let (agent, session_id) = setup_agent_with_extension_manager().await;
+            let tools = agent.list_tools(&session_id, None).await;
 
             // Note: Tool names are prefixed with the normalized extension name "extensionmanager"
             // not the display name "Extension Manager"

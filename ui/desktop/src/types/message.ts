@@ -1,18 +1,54 @@
-import { Message, MessageEvent, ActionRequired, ToolRequest, ToolResponse } from '../api';
+import {
+  Message,
+  MessageEvent,
+  ActionRequired,
+  ToolRequest,
+  ToolResponse,
+  ToolConfirmationRequest,
+} from '../api';
 
 export type ToolRequestMessageContent = ToolRequest & { type: 'toolRequest' };
 export type ToolResponseMessageContent = ToolResponse & { type: 'toolResponse' };
+export type ToolConfirmationRequestContent = ToolConfirmationRequest & {
+  type: 'toolConfirmationRequest';
+};
 export type NotificationEvent = Extract<MessageEvent, { type: 'Notification' }>;
 
 // Compaction response message - must match backend constant
 const COMPACTION_THINKING_TEXT = 'goose is compacting the conversation...';
 
-export function createUserMessage(text: string): Message {
+export interface ImageData {
+  data: string; // base64 encoded image data
+  mimeType: string;
+}
+
+export interface UserInput {
+  msg: string;
+  images: ImageData[];
+}
+
+export function createUserMessage(text: string, images?: ImageData[]): Message {
+  const content: Message['content'] = [];
+
+  if (text.trim()) {
+    content.push({ type: 'text', text });
+  }
+
+  if (images && images.length > 0) {
+    images.forEach((img) => {
+      content.push({
+        type: 'image',
+        data: img.data,
+        mimeType: img.mimeType,
+      });
+    });
+  }
+
   return {
     id: generateMessageId(),
     role: 'user',
     created: Math.floor(Date.now() / 1000),
-    content: [{ type: 'text', text }],
+    content,
     metadata: { userVisible: true, agentVisible: true },
   };
 }
@@ -43,13 +79,34 @@ export function generateMessageId(): string {
   return Math.random().toString(36).substring(2, 10);
 }
 
-export function getTextContent(message: Message): string {
-  return message.content
+export function getTextAndImageContent(message: Message): {
+  textContent: string;
+  imagePaths: string[];
+} {
+  let textContent = '';
+  const imagePaths: string[] = [];
+
+  for (const content of message.content) {
+    if (content.type === 'text') {
+      textContent += content.text;
+    } else if (content.type === 'image') {
+      imagePaths.push(`data:${content.mimeType};base64,${content.data}`);
+    }
+  }
+
+  return { textContent, imagePaths };
+}
+
+export function getReasoningContent(message: Message): string | null {
+  const reasoningContents = message.content
+    .filter((content) => content.type === 'reasoning')
     .map((content) => {
-      if (content.type === 'text') return content.text;
+      if ('text' in content) return content.text;
       return '';
     })
-    .join('');
+    .filter((text) => text.length > 0);
+
+  return reasoningContents.length > 0 ? reasoningContents.join('') : null;
 }
 
 export function getToolRequests(message: Message): (ToolRequest & { type: 'toolRequest' })[] {
@@ -71,6 +128,76 @@ export function getToolConfirmationContent(
     (content): content is ActionRequired & { type: 'actionRequired' } =>
       content.type === 'actionRequired' && content.data.actionType === 'toolConfirmation'
   );
+}
+
+export function getToolConfirmationRequestContent(
+  message: Message
+): ToolConfirmationRequestContent | undefined {
+  return message.content.find(
+    (content): content is ToolConfirmationRequestContent =>
+      content.type === 'toolConfirmationRequest'
+  );
+}
+
+export interface ToolConfirmationData {
+  id: string;
+  toolName: string;
+  arguments: Record<string, unknown>;
+  prompt?: string | null;
+}
+
+export function getAnyToolConfirmationData(message: Message): ToolConfirmationData | undefined {
+  const confirmationRequest = getToolConfirmationRequestContent(message);
+  if (confirmationRequest) {
+    return {
+      id: confirmationRequest.id,
+      toolName: confirmationRequest.toolName,
+      arguments: confirmationRequest.arguments,
+      prompt: confirmationRequest.prompt,
+    };
+  }
+
+  const actionRequired = getToolConfirmationContent(message);
+  if (actionRequired && actionRequired.data.actionType === 'toolConfirmation') {
+    return {
+      id: actionRequired.data.id,
+      toolName: actionRequired.data.toolName,
+      arguments: actionRequired.data.arguments,
+      prompt: actionRequired.data.prompt,
+    };
+  }
+
+  return undefined;
+}
+
+export function getToolConfirmationId(
+  content: ActionRequired & { type: 'actionRequired' }
+): string | undefined {
+  if (content.data.actionType === 'toolConfirmation') {
+    return content.data.id;
+  }
+  return undefined;
+}
+
+export function getPendingToolConfirmationIds(messages: Message[]): Set<string> {
+  const pendingIds = new Set<string>();
+  const respondedIds = new Set<string>();
+
+  for (const message of messages) {
+    const responses = getToolResponses(message);
+    for (const response of responses) {
+      respondedIds.add(response.id);
+    }
+  }
+
+  for (const message of messages) {
+    const confirmationData = getAnyToolConfirmationData(message);
+    if (confirmationData && !respondedIds.has(confirmationData.id)) {
+      pendingIds.add(confirmationData.id);
+    }
+  }
+
+  return pendingIds;
 }
 
 export function getElicitationContent(

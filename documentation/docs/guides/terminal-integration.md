@@ -156,6 +156,10 @@ Your terminal prompt now shows the context usage and model name (shortened for r
 ```bash
 ●●○○○ sonnet ~/projects $
 ```
+## Shell Completion for goose Commands
+
+`@goose` provides context-aware assistance based on your command history. To enable tab completion of goose CLI commands (like `goose session`, `goose run`, etc.), see the [shell completion documentation](/docs/guides/goose-cli-commands#completion).
+
 ## Troubleshooting
 
 **goose doesn't see recent commands:**
@@ -163,7 +167,7 @@ If you run commands but goose says it doesn't see any recent activity, check if 
 You can also check the id of the goose session in your current terminal:
 ```bash
 # Check if session ID exists
-echo $GOOSE_SESSION_ID
+echo $AGENT_SESSION_ID
 # Should show something like: 20251209_151730
 ```
 To share context across terminal windows, use a [named session](#named-sessions) instead.

@@ -18,7 +18,7 @@ use std::sync::{Arc, LazyLock};
 use tracing::{info, warn};
 use utoipa::ToSchema;
 
-pub const CURRENT_SCHEMA_VERSION: i32 = 6;
+pub const CURRENT_SCHEMA_VERSION: i32 = 7;
 pub const SESSIONS_FOLDER: &str = "sessions";
 pub const DB_NAME: &str = "sessions.db";
 
@@ -31,6 +31,7 @@ pub enum SessionType {
     SubAgent,
     Hidden,
     Terminal,
+    Gateway,
 }
 
 impl std::fmt::Display for SessionType {
@@ -41,6 +42,7 @@ impl std::fmt::Display for SessionType {
             SessionType::Hidden => write!(f, "hidden"),
             SessionType::Scheduled => write!(f, "scheduled"),
             SessionType::Terminal => write!(f, "terminal"),
+            SessionType::Gateway => write!(f, "gateway"),
         }
     }
 }
@@ -55,6 +57,7 @@ impl std::str::FromStr for SessionType {
             "hidden" => Ok(SessionType::Hidden),
             "scheduled" => Ok(SessionType::Scheduled),
             "terminal" => Ok(SessionType::Terminal),
+            "gateway" => Ok(SessionType::Gateway),
             _ => Err(anyhow::anyhow!("Invalid session type: {}", s)),
         }
     }
@@ -344,7 +347,7 @@ impl SessionManager {
             .count();
 
         if user_message_count <= MSG_COUNT_FOR_SESSION_NAME_GENERATION {
-            let name = provider.generate_session_name(&conversation).await?;
+            let name = provider.generate_session_name(id, &conversation).await?;
             self.update(id).system_generated_name(name).apply().await
         } else {
             Ok(())
@@ -361,6 +364,18 @@ impl SessionManager {
     ) -> Result<crate::session::chat_history_search::ChatRecallResults> {
         self.storage
             .search_chat_history(query, limit, after_date, before_date, exclude_session_id)
+            .await
+    }
+
+    pub async fn update_message_metadata<F>(id: &str, message_id: &str, f: F) -> Result<()>
+    where
+        F: FnOnce(
+            crate::conversation::message::MessageMetadata,
+        ) -> crate::conversation::message::MessageMetadata,
+    {
+        Self::instance()
+            .storage
+            .update_message_metadata(id, message_id, f)
             .await
     }
 }
@@ -479,7 +494,7 @@ impl SessionStorage {
         let options = SqliteConnectOptions::new()
             .filename(path)
             .create_if_missing(true)
-            .busy_timeout(std::time::Duration::from_secs(5))
+            .busy_timeout(std::time::Duration::from_secs(30))
             .journal_mode(sqlx::sqlite::SqliteJournalMode::Wal);
 
         SqlitePoolOptions::new().connect_lazy_with(options)
@@ -575,6 +590,7 @@ impl SessionStorage {
             r#"
             CREATE TABLE messages (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
+                message_id TEXT,
                 session_id TEXT NOT NULL REFERENCES sessions(id),
                 role TEXT NOT NULL,
                 content_json TEXT NOT NULL,
@@ -592,6 +608,9 @@ impl SessionStorage {
             .execute(pool)
             .await?;
         sqlx::query("CREATE INDEX idx_messages_timestamp ON messages(timestamp)")
+            .execute(pool)
+            .await?;
+        sqlx::query("CREATE INDEX idx_messages_message_id ON messages(message_id)")
             .execute(pool)
             .await?;
         sqlx::query("CREATE INDEX idx_sessions_updated ON sessions(updated_at DESC)")
@@ -649,7 +668,7 @@ impl SessionStorage {
     }
 
     async fn import_legacy_session(pool: &Pool<Sqlite>, session: &Session) -> Result<()> {
-        let mut tx = pool.begin().await?;
+        let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
 
         let recipe_json = match &session.recipe {
             Some(recipe) => Some(serde_json::to_string(recipe)?),
@@ -681,7 +700,7 @@ impl SessionStorage {
         .bind(&session.name)
         .bind(session.user_set_name)
         .bind(session.session_type.to_string())
-        .bind(session.working_dir.to_string_lossy().as_ref())
+        .bind(&*session.working_dir.to_string_lossy())
         .bind(session.created_at)
         .bind(session.updated_at)
         .bind(serde_json::to_string(&session.extension_data)?)
@@ -708,7 +727,9 @@ impl SessionStorage {
     }
 
     async fn run_migrations(pool: &Pool<Sqlite>) -> Result<()> {
-        let current_version = Self::get_schema_version(pool).await?;
+        let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+
+        let current_version = Self::get_schema_version(&mut tx).await?;
 
         if current_version < CURRENT_SCHEMA_VERSION {
             info!(
@@ -718,18 +739,19 @@ impl SessionStorage {
 
             for version in (current_version + 1)..=CURRENT_SCHEMA_VERSION {
                 info!("  Applying migration v{}...", version);
-                Self::apply_migration(pool, version).await?;
-                Self::update_schema_version(pool, version).await?;
+                Self::apply_migration(&mut tx, version).await?;
+                Self::update_schema_version(&mut tx, version).await?;
                 info!("  ✓ Migration v{} complete", version);
             }
 
             info!("All migrations complete");
         }
 
+        tx.commit().await?;
         Ok(())
     }
 
-    async fn get_schema_version(pool: &Pool<Sqlite>) -> Result<i32> {
+    async fn get_schema_version(tx: &mut sqlx::Transaction<'_, Sqlite>) -> Result<i32> {
         let table_exists = sqlx::query_scalar::<_, bool>(
             r#"
             SELECT EXISTS (
@@ -738,7 +760,7 @@ impl SessionStorage {
             )
         "#,
         )
-        .fetch_one(pool)
+        .fetch_one(&mut **tx)
         .await?;
 
         if !table_exists {
@@ -746,21 +768,25 @@ impl SessionStorage {
         }
 
         let version = sqlx::query_scalar::<_, i32>("SELECT MAX(version) FROM schema_version")
-            .fetch_one(pool)
+            .fetch_one(&mut **tx)
             .await?;
 
         Ok(version)
     }
 
-    async fn update_schema_version(pool: &Pool<Sqlite>, version: i32) -> Result<()> {
+    async fn update_schema_version(
+        tx: &mut sqlx::Transaction<'_, Sqlite>,
+        version: i32,
+    ) -> Result<()> {
         sqlx::query("INSERT INTO schema_version (version) VALUES (?)")
             .bind(version)
-            .execute(pool)
+            .execute(&mut **tx)
             .await?;
         Ok(())
     }
 
-    async fn apply_migration(pool: &Pool<Sqlite>, version: i32) -> Result<()> {
+    #[allow(clippy::too_many_lines)]
+    async fn apply_migration(tx: &mut sqlx::Transaction<'_, Sqlite>, version: i32) -> Result<()> {
         match version {
             1 => {
                 sqlx::query(
@@ -771,7 +797,7 @@ impl SessionStorage {
                     )
                 "#,
                 )
-                .execute(pool)
+                .execute(&mut **tx)
                 .await?;
             }
             2 => {
@@ -780,7 +806,7 @@ impl SessionStorage {
                     ALTER TABLE sessions ADD COLUMN user_recipe_values_json TEXT
                 "#,
                 )
-                .execute(pool)
+                .execute(&mut **tx)
                 .await?;
             }
             3 => {
@@ -789,7 +815,7 @@ impl SessionStorage {
                     ALTER TABLE messages ADD COLUMN metadata_json TEXT
                 "#,
                 )
-                .execute(pool)
+                .execute(&mut **tx)
                 .await?;
             }
             4 => {
@@ -798,7 +824,7 @@ impl SessionStorage {
                     ALTER TABLE sessions ADD COLUMN name TEXT DEFAULT ''
                 "#,
                 )
-                .execute(pool)
+                .execute(&mut **tx)
                 .await?;
 
                 sqlx::query(
@@ -806,7 +832,7 @@ impl SessionStorage {
                     ALTER TABLE sessions ADD COLUMN user_set_name BOOLEAN DEFAULT FALSE
                 "#,
                 )
-                .execute(pool)
+                .execute(&mut **tx)
                 .await?;
             }
             5 => {
@@ -815,11 +841,11 @@ impl SessionStorage {
                     ALTER TABLE sessions ADD COLUMN session_type TEXT NOT NULL DEFAULT 'user'
                 "#,
                 )
-                .execute(pool)
+                .execute(&mut **tx)
                 .await?;
 
                 sqlx::query("CREATE INDEX idx_sessions_type ON sessions(session_type)")
-                    .execute(pool)
+                    .execute(&mut **tx)
                     .await?;
             }
             6 => {
@@ -828,7 +854,7 @@ impl SessionStorage {
                     ALTER TABLE sessions ADD COLUMN provider_name TEXT
                 "#,
                 )
-                .execute(pool)
+                .execute(&mut **tx)
                 .await?;
 
                 sqlx::query(
@@ -836,8 +862,30 @@ impl SessionStorage {
                     ALTER TABLE sessions ADD COLUMN model_config_json TEXT
                 "#,
                 )
-                .execute(pool)
+                .execute(&mut **tx)
                 .await?;
+            }
+            7 => {
+                sqlx::query(
+                    r#"
+                    ALTER TABLE messages ADD COLUMN message_id TEXT
+                "#,
+                )
+                .execute(&mut **tx)
+                .await?;
+
+                sqlx::query(
+                    r#"
+                    UPDATE messages
+                    SET message_id = 'msg_' || session_id || '_' || id
+                "#,
+                )
+                .execute(&mut **tx)
+                .await?;
+
+                sqlx::query("CREATE INDEX idx_messages_message_id ON messages(message_id)")
+                    .execute(&mut **tx)
+                    .await?;
             }
             _ => {
                 anyhow::bail!("Unknown migration version: {}", version);
@@ -854,7 +902,7 @@ impl SessionStorage {
         session_type: SessionType,
     ) -> Result<Session> {
         let pool = self.pool().await?;
-        let mut tx = pool.begin().await?;
+        let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
 
         let today = chrono::Utc::now().format("%Y%m%d").to_string();
         let session = sqlx::query_as(
@@ -879,7 +927,7 @@ impl SessionStorage {
             .bind(&today)
             .bind(&name)
             .bind(session_type.to_string())
-            .bind(working_dir.to_string_lossy().as_ref())
+            .bind(&*working_dir.to_string_lossy())
             .fetch_one(&mut *tx)
             .await?;
 
@@ -1026,7 +1074,7 @@ impl SessionStorage {
         }
 
         let pool = self.pool().await?;
-        let mut tx = pool.begin().await?;
+        let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
         q = q.bind(&builder.session_id);
         q.execute(&mut *tx).await?;
 
@@ -1036,16 +1084,19 @@ impl SessionStorage {
 
     async fn get_conversation(&self, session_id: &str) -> Result<Conversation> {
         let pool = self.pool().await?;
-        let rows = sqlx::query_as::<_, (String, String, i64, Option<String>)>(
-            "SELECT role, content_json, created_timestamp, metadata_json FROM messages WHERE session_id = ? ORDER BY timestamp",
+        let rows = sqlx::query_as::<_, (String, String, i64, Option<String>, Option<String>)>(
+            // Order by created_timestamp, then by id to break ties. created_timestamp is in seconds,
+            // so messages created in the same second (e.g., tool request and response) need to
+            // maintain their insertion order via the auto-increment id.
+            "SELECT role, content_json, created_timestamp, metadata_json, message_id FROM messages WHERE session_id = ? ORDER BY created_timestamp, id",
         )
             .bind(session_id)
             .fetch_all(pool)
             .await?;
 
         let mut messages = Vec::new();
-        for (idx, (role_str, content_json, created_timestamp, metadata_json)) in
-            rows.into_iter().enumerate()
+        for (role_str, content_json, created_timestamp, metadata_json, message_id) in
+            rows.into_iter()
         {
             let role = match role_str.as_str() {
                 "user" => Role::User,
@@ -1060,7 +1111,9 @@ impl SessionStorage {
 
             let mut message = Message::new(role, created_timestamp, content);
             message.metadata = metadata;
-            message = message.with_id(format!("msg_{}_{}", session_id, idx));
+            if let Some(id) = message_id {
+                message = message.with_id(id);
+            }
             messages.push(message);
         }
 
@@ -1069,16 +1122,22 @@ impl SessionStorage {
 
     async fn add_message(&self, session_id: &str, message: &Message) -> Result<()> {
         let pool = self.pool().await?;
-        let mut tx = pool.begin().await?;
+        let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
 
         let metadata_json = serde_json::to_string(&message.metadata)?;
 
+        let message_id = message
+            .id
+            .clone()
+            .unwrap_or_else(|| format!("msg_{}_{}", session_id, uuid::Uuid::new_v4()));
+
         sqlx::query(
             r#"
-            INSERT INTO messages (session_id, role, content_json, created_timestamp, metadata_json)
-            VALUES (?, ?, ?, ?, ?)
+            INSERT INTO messages (message_id, session_id, role, content_json, created_timestamp, metadata_json)
+            VALUES (?, ?, ?, ?, ?, ?)
         "#,
         )
+        .bind(message_id)
         .bind(session_id)
         .bind(role_to_string(&message.role))
         .bind(serde_json::to_string(&message.content)?)
@@ -1101,7 +1160,7 @@ impl SessionStorage {
         session_id: &str,
         conversation: &Conversation,
     ) -> Result<()> {
-        let mut tx = pool.begin().await?;
+        let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
 
         sqlx::query("DELETE FROM messages WHERE session_id = ?")
             .bind(session_id)
@@ -1111,12 +1170,18 @@ impl SessionStorage {
         for message in conversation.messages() {
             let metadata_json = serde_json::to_string(&message.metadata)?;
 
+            let message_id = message
+                .id
+                .clone()
+                .unwrap_or_else(|| format!("msg_{}_{}", session_id, uuid::Uuid::new_v4()));
+
             sqlx::query(
                 r#"
-            INSERT INTO messages (session_id, role, content_json, created_timestamp, metadata_json)
-            VALUES (?, ?, ?, ?, ?)
+            INSERT INTO messages (message_id, session_id, role, content_json, created_timestamp, metadata_json)
+            VALUES (?, ?, ?, ?, ?, ?)
         "#,
             )
+            .bind(message_id)
             .bind(session_id)
             .bind(role_to_string(&message.role))
             .bind(serde_json::to_string(&message.content)?)
@@ -1178,7 +1243,7 @@ impl SessionStorage {
 
     async fn delete_session(&self, session_id: &str) -> Result<()> {
         let pool = self.pool().await?;
-        let mut tx = pool.begin().await?;
+        let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
 
         let exists =
             sqlx::query_scalar::<_, bool>("SELECT EXISTS(SELECT 1 FROM sessions WHERE id = ?)")
@@ -1285,14 +1350,23 @@ impl SessionStorage {
             )
             .await?;
 
-        session_manager
+        let mut builder = session_manager
             .update(&new_session.id)
             .extension_data(original_session.extension_data)
             .schedule_id(original_session.schedule_id)
             .recipe(original_session.recipe)
-            .user_recipe_values(original_session.user_recipe_values)
-            .apply()
-            .await?;
+            .user_recipe_values(original_session.user_recipe_values);
+
+        // Preserve provider and model config from original session
+        if let Some(provider_name) = original_session.provider_name {
+            builder = builder.provider_name(provider_name);
+        }
+
+        if let Some(model_config) = original_session.model_config {
+            builder = builder.model_config(model_config);
+        }
+
+        builder.apply().await?;
 
         if let Some(conversation) = original_session.conversation {
             self.replace_conversation(&new_session.id, &conversation)
@@ -1335,6 +1409,48 @@ impl SessionStorage {
         .execute()
         .await
     }
+
+    async fn update_message_metadata<F>(
+        &self,
+        session_id: &str,
+        message_id: &str,
+        f: F,
+    ) -> Result<()>
+    where
+        F: FnOnce(
+            crate::conversation::message::MessageMetadata,
+        ) -> crate::conversation::message::MessageMetadata,
+    {
+        let pool = self.pool().await?;
+        let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+
+        let current_metadata_json = sqlx::query_scalar::<_, String>(
+            "SELECT metadata_json FROM messages WHERE message_id = ? AND session_id = ?",
+        )
+        .bind(message_id)
+        .bind(session_id)
+        .fetch_one(&mut *tx)
+        .await?;
+
+        let current_metadata: crate::conversation::message::MessageMetadata =
+            serde_json::from_str(&current_metadata_json)?;
+
+        let new_metadata = f(current_metadata);
+        let metadata_json = serde_json::to_string(&new_metadata)?;
+
+        sqlx::query(
+            "UPDATE messages SET metadata_json = ? WHERE message_id = ? AND session_id = ?",
+        )
+        .bind(metadata_json)
+        .bind(message_id)
+        .bind(session_id)
+        .execute(&mut *tx)
+        .await?;
+
+        tx.commit().await?;
+
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -1344,6 +1460,97 @@ mod tests {
     use tempfile::TempDir;
 
     const NUM_CONCURRENT_SESSIONS: i32 = 10;
+
+    async fn run_lock_upgrade_attempt(
+        pool: Pool<Sqlite>,
+        session_id: String,
+        begin_statement: &'static str,
+        worker_id: i32,
+        barrier: Option<Arc<tokio::sync::Barrier>>,
+    ) -> anyhow::Result<()> {
+        let mut tx = pool.begin_with(begin_statement).await?;
+
+        sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM sessions WHERE id = ?")
+            .bind(&session_id)
+            .fetch_one(&mut *tx)
+            .await?;
+
+        if let Some(barrier) = barrier {
+            barrier.wait().await;
+        }
+
+        sqlx::query("UPDATE sessions SET total_tokens = ? WHERE id = ?")
+            .bind(worker_id)
+            .bind(&session_id)
+            .execute(&mut *tx)
+            .await?;
+
+        tx.commit().await?;
+        Ok(())
+    }
+
+    async fn run_lock_upgrade_race(
+        pool: Pool<Sqlite>,
+        session_id: String,
+        begin_statement: &'static str,
+        use_barrier: bool,
+    ) -> Vec<anyhow::Result<()>> {
+        let barrier = if use_barrier {
+            Some(Arc::new(tokio::sync::Barrier::new(2)))
+        } else {
+            None
+        };
+        let mut handles = Vec::new();
+
+        for worker_id in 0..2 {
+            let pool = pool.clone();
+            let session_id = session_id.clone();
+            let barrier = barrier.clone();
+            handles.push(tokio::spawn(async move {
+                run_lock_upgrade_attempt(pool, session_id, begin_statement, worker_id, barrier)
+                    .await
+            }));
+        }
+
+        let mut results = Vec::new();
+        for handle in handles {
+            results.push(handle.await.expect("lock-upgrade task panicked"));
+        }
+        results
+    }
+
+    #[tokio::test]
+    async fn test_begin_immediate_prevents_lock_upgrade_deadlock() {
+        let temp_dir = TempDir::new().unwrap();
+        let session_manager = SessionManager::new(temp_dir.path().to_path_buf());
+
+        let session = session_manager
+            .create_session(
+                PathBuf::from("/tmp/lock-upgrade-test"),
+                "Lock Upgrade Session".to_string(),
+                SessionType::User,
+            )
+            .await
+            .unwrap();
+
+        let pool = session_manager.storage().pool.clone();
+
+        let results = run_lock_upgrade_race(pool.clone(), session.id.clone(), "BEGIN", true).await;
+        assert!(
+            results.iter().any(Result::is_err),
+            "BEGIN (DEFERRED) should cause SQLITE_BUSY when two tasks try to upgrade SHARED → RESERVED"
+        );
+
+        let results = run_lock_upgrade_race(pool, session.id, "BEGIN IMMEDIATE", false).await;
+        assert!(
+            results.iter().all(Result::is_ok),
+            "BEGIN IMMEDIATE should serialize contention without SQLITE_BUSY: {:?}",
+            results
+                .iter()
+                .filter_map(|r| r.as_ref().err().map(ToString::to_string))
+                .collect::<Vec<_>>()
+        );
+    }
 
     #[tokio::test]
     async fn test_concurrent_session_creation() {

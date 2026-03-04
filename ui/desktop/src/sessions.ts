@@ -6,8 +6,28 @@ import {
   hasExtensionOverrides,
 } from './store/extensionOverrides';
 import type { FixedExtensionEntry } from './components/ConfigContext';
+import { AppEvents } from './constants/events';
+import { decodeRecipe, Recipe } from './recipe';
+
+export function shouldShowNewChatTitle(session: Session): boolean {
+  if (session.recipe) {
+    return false;
+  }
+  return !session.user_set_name && session.message_count === 0;
+}
 
 export function resumeSession(session: Session, setView: setViewType) {
+  const eventDetail = {
+    sessionId: session.id,
+    initialMessage: undefined,
+  };
+
+  window.dispatchEvent(
+    new CustomEvent(AppEvents.ADD_ACTIVE_SESSION, {
+      detail: eventDetail,
+    })
+  );
+
   setView('pair', {
     disableAnimation: true,
     resumeSessionId: session.id,
@@ -17,16 +37,16 @@ export function resumeSession(session: Session, setView: setViewType) {
 export async function createSession(
   workingDir: string,
   options?: {
-    recipeId?: string;
     recipeDeeplink?: string;
+    recipeId?: string;
     extensionConfigs?: ExtensionConfig[];
     allExtensions?: FixedExtensionEntry[];
   }
 ): Promise<Session> {
   const body: {
     working_dir: string;
+    recipe?: Recipe;
     recipe_id?: string;
-    recipe_deeplink?: string;
     extension_overrides?: ExtensionConfig[];
   } = {
     working_dir: workingDir,
@@ -35,7 +55,7 @@ export async function createSession(
   if (options?.recipeId) {
     body.recipe_id = options.recipeId;
   } else if (options?.recipeDeeplink) {
-    body.recipe_deeplink = options.recipeDeeplink;
+    body.recipe = await decodeRecipe(options.recipeDeeplink);
   }
 
   if (options?.extensionConfigs && options.extensionConfigs.length > 0) {
@@ -54,27 +74,39 @@ export async function createSession(
     body,
     throwOnError: true,
   });
-
   return newAgent.data;
 }
 
 export async function startNewSession(
-  workingDir: string,
   initialText: string | undefined,
   setView: setViewType,
+  workingDir: string,
   options?: {
-    recipeId?: string;
     recipeDeeplink?: string;
+    recipeId?: string;
     allExtensions?: FixedExtensionEntry[];
   }
 ): Promise<Session> {
   const session = await createSession(workingDir, options);
+  window.dispatchEvent(new CustomEvent(AppEvents.SESSION_CREATED, { detail: { session } }));
+
+  const initialMessage = initialText ? { msg: initialText, images: [] } : undefined;
+
+  const eventDetail = {
+    sessionId: session.id,
+    initialMessage,
+  };
+
+  window.dispatchEvent(
+    new CustomEvent(AppEvents.ADD_ACTIVE_SESSION, {
+      detail: eventDetail,
+    })
+  );
 
   setView('pair', {
     disableAnimation: true,
-    initialMessage: initialText,
+    initialMessage,
     resumeSessionId: session.id,
   });
-
   return session;
 }

@@ -21,6 +21,7 @@ import ScheduleDetailView from './ScheduleDetailView';
 import { toastError, toastSuccess } from '../../toasts';
 import cronstrue from 'cronstrue';
 import { formatToLocalDateWithTimezone } from '../../utils/date';
+import { errorMessage } from '../../utils/conversionUtils';
 import { MainPanelLayout } from '../Layout/MainPanelLayout';
 import { ViewOptions } from '../../utils/navigationUtils';
 import { trackScheduleCreated, trackScheduleDeleted, getErrorType } from '../../utils/analytics';
@@ -61,7 +62,7 @@ const ScheduleCard: React.FC<{
 
   return (
     <Card
-      className="py-2 px-4 mb-2 bg-background-default border-none hover:bg-background-muted cursor-pointer transition-all duration-150"
+      className="py-2 px-4 mb-2 bg-background-primary border-none hover:bg-background-secondary cursor-pointer transition-all duration-150"
       onClick={() => onNavigateToDetail(job.id)}
     >
       <div className="flex justify-between items-start gap-4">
@@ -83,10 +84,10 @@ const ScheduleCard: React.FC<{
               </span>
             )}
           </div>
-          <p className="text-text-muted text-sm mb-2 line-clamp-2" title={readableCron}>
+          <p className="text-text-secondary text-sm mb-2 line-clamp-2" title={readableCron}>
             {readableCron}
           </p>
-          <div className="flex items-center text-xs text-text-muted">
+          <div className="flex items-center text-xs text-text-secondary">
             <span>Last run: {formattedLastRun}</span>
           </div>
         </div>
@@ -205,11 +206,7 @@ const SchedulesView: React.FC<SchedulesViewProps> = ({ onClose: _onClose }) => {
       setSchedules(fetchedSchedules);
     } catch (error) {
       console.error('Failed to fetch schedules:', error);
-      setApiError(
-        error instanceof Error
-          ? error.message
-          : 'An unknown error occurred while fetching schedules.'
-      );
+      setApiError(errorMessage(error, 'An unknown error occurred while fetching schedules.'));
     } finally {
       setIsLoading(false);
     }
@@ -270,7 +267,7 @@ const SchedulesView: React.FC<SchedulesViewProps> = ({ onClose: _onClose }) => {
       setEditingSchedule(null);
     } catch (error) {
       console.error('Failed to save schedule:', error);
-      const errorMsg = error instanceof Error ? error.message : 'Unknown error saving schedule.';
+      const errorMsg = errorMessage(error, 'Unknown error saving schedule.');
       setSubmitApiError(errorMsg);
 
       if (!editingSchedule) {
@@ -295,7 +292,7 @@ const SchedulesView: React.FC<SchedulesViewProps> = ({ onClose: _onClose }) => {
       await fetchSchedules();
     } catch (error) {
       console.error(`Failed to delete schedule "${id}":`, error);
-      const errorMsg = error instanceof Error ? error.message : `Unknown error deleting "${id}".`;
+      const errorMsg = errorMessage(error, `Unknown error deleting "${id}".`);
       setApiError(errorMsg);
       trackScheduleDeleted(false, getErrorType(error));
     } finally {
@@ -320,7 +317,7 @@ const SchedulesView: React.FC<SchedulesViewProps> = ({ onClose: _onClose }) => {
       await fetchSchedules();
     } catch (error) {
       console.error(`Failed to pause schedule "${id}":`, error);
-      const errorMsg = error instanceof Error ? error.message : `Unknown error pausing "${id}".`;
+      const errorMsg = errorMessage(error, `Unknown error pausing "${id}".`);
       setApiError(errorMsg);
       toastError({
         title: 'Pause Schedule Error',
@@ -348,7 +345,7 @@ const SchedulesView: React.FC<SchedulesViewProps> = ({ onClose: _onClose }) => {
       await fetchSchedules();
     } catch (error) {
       console.error(`Failed to unpause schedule "${id}":`, error);
-      const errorMsg = error instanceof Error ? error.message : `Unknown error unpausing "${id}".`;
+      const errorMsg = errorMessage(error, `Unknown error unpausing "${id}".`);
       setApiError(errorMsg);
       toastError({
         title: 'Unpause Schedule Error',
@@ -376,8 +373,7 @@ const SchedulesView: React.FC<SchedulesViewProps> = ({ onClose: _onClose }) => {
       await fetchSchedules();
     } catch (error) {
       console.error(`Failed to kill running job "${id}":`, error);
-      const errorMsg =
-        error instanceof Error ? error.message : `Unknown error killing job "${id}".`;
+      const errorMsg = errorMessage(error, `Unknown error killing job "${id}".`);
       setApiError(errorMsg);
       toastError({
         title: 'Kill Job Error',
@@ -414,8 +410,7 @@ const SchedulesView: React.FC<SchedulesViewProps> = ({ onClose: _onClose }) => {
       }
     } catch (error) {
       console.error(`Failed to inspect running job "${id}":`, error);
-      const errorMsg =
-        error instanceof Error ? error.message : `Unknown error inspecting job "${id}".`;
+      const errorMsg = errorMessage(error, `Unknown error inspecting job "${id}".`);
       setApiError(errorMsg);
       toastError({
         title: 'Inspect Job Error',
@@ -447,7 +442,7 @@ const SchedulesView: React.FC<SchedulesViewProps> = ({ onClose: _onClose }) => {
     <>
       <MainPanelLayout>
         <div className="flex-1 flex flex-col min-h-0">
-          <div className="bg-background-default px-8 pb-8 pt-16">
+          <div className="bg-background-primary px-8 pb-8 pt-16">
             <div className="flex flex-col page-transition">
               <div className="flex justify-between items-center mb-1">
                 <h1 className="text-4xl font-light">Scheduler</h1>
@@ -475,7 +470,7 @@ const SchedulesView: React.FC<SchedulesViewProps> = ({ onClose: _onClose }) => {
                   </Button>
                 </div>
               </div>
-              <p className="text-sm text-text-muted mb-1">
+              <p className="text-sm text-text-secondary mb-1">
                 Create and manage scheduled tasks to run recipes automatically at specified times.
               </p>
             </div>
@@ -485,21 +480,23 @@ const SchedulesView: React.FC<SchedulesViewProps> = ({ onClose: _onClose }) => {
             <ScrollArea className="h-full">
               <div className="h-full relative">
                 {apiError && (
-                  <div className="mb-4 p-4 bg-background-error border border-border-error rounded-md">
-                    <p className="text-text-error text-sm">Error: {apiError}</p>
+                  <div className="mb-4 p-4 bg-background-danger border border-border-danger rounded-md">
+                    <p className="text-text-danger text-sm">Error: {apiError}</p>
                   </div>
                 )}
 
                 {isLoading && schedules.length === 0 && (
                   <div className="flex justify-center items-center py-12">
-                    <div className="animate-spin rounded-full h-8 w-8 border-t-2 border-b-2 border-text-default"></div>
+                    <div className="animate-spin rounded-full h-8 w-8 border-t-2 border-b-2"></div>
                   </div>
                 )}
 
                 {!isLoading && !apiError && schedules.length === 0 && (
                   <div className="flex flex-col pt-4 pb-12">
-                    <CircleDotDashed className="h-5 w-5 text-text-muted mb-3.5" />
-                    <p className="text-base text-text-muted font-light mb-2">No schedules yet</p>
+                    <CircleDotDashed className="h-5 w-5 text-text-secondary mb-3.5" />
+                    <p className="text-base text-text-secondary font-light mb-2">
+                      No schedules yet
+                    </p>
                   </div>
                 )}
 

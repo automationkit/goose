@@ -1,7 +1,7 @@
 use crate::routes::errors::ErrorResponse;
 use crate::routes::recipe_utils::{apply_recipe_to_agent, build_recipe_with_parameter_values};
 use crate::state::AppState;
-use axum::extract::State;
+use axum::extract::{DefaultBodyLimit, State};
 use axum::routing::post;
 use axum::{
     extract::Path,
@@ -11,7 +11,6 @@ use axum::{
 };
 use goose::agents::ExtensionConfig;
 use goose::recipe::Recipe;
-use goose::session::extension_data::ExtensionState;
 use goose::session::session_manager::SessionInsights;
 use goose::session::{EnabledExtensionsState, Session};
 use serde::{Deserialize, Serialize};
@@ -51,28 +50,17 @@ pub struct ImportSessionRequest {
     json: String,
 }
 
-#[derive(Debug, Deserialize, ToSchema)]
-#[serde(rename_all = "lowercase")]
-pub enum EditType {
-    Fork,
-    Edit,
-}
-
 #[derive(Deserialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
-pub struct EditMessageRequest {
-    timestamp: i64,
-    #[serde(default = "default_edit_type")]
-    edit_type: EditType,
-}
-
-fn default_edit_type() -> EditType {
-    EditType::Fork
+pub struct ForkRequest {
+    timestamp: Option<i64>,
+    truncate: bool,
+    copy: bool,
 }
 
 #[derive(Serialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
-pub struct EditMessageResponse {
+pub struct ForkResponse {
     session_id: String,
 }
 
@@ -258,7 +246,9 @@ async fn update_session_user_recipe_values(
                     status,
                 })?;
             if let Some(prompt) = apply_recipe_to_agent(&agent, &recipe, false).await {
-                agent.extend_system_prompt(prompt).await;
+                agent
+                    .extend_system_prompt("recipe".to_string(), prompt)
+                    .await;
             }
             Ok(Json(UpdateSessionUserRecipeValuesResponse { recipe }))
         }
@@ -369,16 +359,16 @@ async fn import_session(
 
 #[utoipa::path(
     post,
-    path = "/sessions/{session_id}/edit_message",
-    request_body = EditMessageRequest,
+    path = "/sessions/{session_id}/fork",
+    request_body = ForkRequest,
     params(
         ("session_id" = String, Path, description = "Unique identifier for the session")
     ),
     responses(
-        (status = 200, description = "Session prepared for editing - frontend should submit the edited message", body = EditMessageResponse),
-        (status = 400, description = "Bad request - Invalid message timestamp"),
+        (status = 200, description = "Session forked successfully", body = ForkResponse),
+        (status = 400, description = "Bad request - truncate=true requires timestamp"),
         (status = 401, description = "Unauthorized - Invalid or missing API key"),
-        (status = 404, description = "Session or message not found"),
+        (status = 404, description = "Session not found"),
         (status = 500, description = "Internal server error")
     ),
     security(
@@ -386,51 +376,75 @@ async fn import_session(
     ),
     tag = "Session Management"
 )]
-async fn edit_message(
+async fn fork_session(
     State(state): State<Arc<AppState>>,
     Path(session_id): Path<String>,
-    Json(request): Json<EditMessageRequest>,
-) -> Result<Json<EditMessageResponse>, StatusCode> {
-    let manager = state.session_manager();
-    match request.edit_type {
-        EditType::Fork => {
-            let new_session = manager
-                .copy_session(&session_id, "(edited)".to_string())
-                .await
-                .map_err(|e| {
-                    tracing::error!("Failed to copy session: {}", e);
-                    goose::posthog::emit_error("session_copy_failed", &e.to_string());
-                    StatusCode::INTERNAL_SERVER_ERROR
-                })?;
-
-            manager
-                .truncate_conversation(&new_session.id, request.timestamp)
-                .await
-                .map_err(|e| {
-                    tracing::error!("Failed to truncate conversation: {}", e);
-                    goose::posthog::emit_error("session_truncate_failed", &e.to_string());
-                    StatusCode::INTERNAL_SERVER_ERROR
-                })?;
-
-            Ok(Json(EditMessageResponse {
-                session_id: new_session.id,
-            }))
-        }
-        EditType::Edit => {
-            manager
-                .truncate_conversation(&session_id, request.timestamp)
-                .await
-                .map_err(|e| {
-                    tracing::error!("Failed to truncate conversation: {}", e);
-                    goose::posthog::emit_error("session_truncate_failed", &e.to_string());
-                    StatusCode::INTERNAL_SERVER_ERROR
-                })?;
-
-            Ok(Json(EditMessageResponse {
-                session_id: session_id.clone(),
-            }))
-        }
+    Json(request): Json<ForkRequest>,
+) -> Result<Json<ForkResponse>, ErrorResponse> {
+    if request.truncate && request.timestamp.is_none() {
+        return Err(ErrorResponse {
+            message: "truncate=true requires a timestamp".to_string(),
+            status: StatusCode::BAD_REQUEST,
+        });
     }
+
+    let session_manager = state.session_manager();
+
+    let target_session_id = if request.copy {
+        let original = session_manager
+            .get_session(&session_id, false)
+            .await
+            .map_err(|e| {
+                tracing::error!("Failed to get session: {}", e);
+                goose::posthog::emit_error("session_get_failed", &e.to_string());
+                ErrorResponse {
+                    message: if e.to_string().contains("not found") {
+                        format!("Session {} not found", session_id)
+                    } else {
+                        format!("Failed to get session: {}", e)
+                    },
+                    status: if e.to_string().contains("not found") {
+                        StatusCode::NOT_FOUND
+                    } else {
+                        StatusCode::INTERNAL_SERVER_ERROR
+                    },
+                }
+            })?;
+
+        let copied = session_manager
+            .copy_session(&session_id, original.name)
+            .await
+            .map_err(|e| {
+                tracing::error!("Failed to copy session: {}", e);
+                goose::posthog::emit_error("session_copy_failed", &e.to_string());
+                ErrorResponse {
+                    message: format!("Failed to copy session: {}", e),
+                    status: StatusCode::INTERNAL_SERVER_ERROR,
+                }
+            })?;
+
+        copied.id
+    } else {
+        session_id.clone()
+    };
+
+    if request.truncate {
+        session_manager
+            .truncate_conversation(&target_session_id, request.timestamp.unwrap_or(0))
+            .await
+            .map_err(|e| {
+                tracing::error!("Failed to truncate conversation: {}", e);
+                goose::posthog::emit_error("session_truncate_failed", &e.to_string());
+                ErrorResponse {
+                    message: format!("Failed to truncate conversation: {}", e),
+                    status: StatusCode::INTERNAL_SERVER_ERROR,
+                }
+            })?;
+    }
+
+    Ok(Json(ForkResponse {
+        session_id: target_session_id,
+    }))
 }
 
 #[derive(Serialize, ToSchema)]
@@ -466,10 +480,10 @@ async fn get_session_extensions(
         .await
         .map_err(|_| StatusCode::NOT_FOUND)?;
 
-    // Try to get session-specific extensions, fall back to global config
-    let extensions = EnabledExtensionsState::from_extension_data(&session.extension_data)
-        .map(|state| state.extensions)
-        .unwrap_or_else(goose::config::get_enabled_extensions);
+    let extensions = EnabledExtensionsState::extensions_or_default(
+        Some(&session.extension_data),
+        goose::config::Config::global(),
+    );
 
     Ok(Json(SessionExtensionsResponse { extensions }))
 }
@@ -477,20 +491,109 @@ async fn get_session_extensions(
 pub fn routes(state: Arc<AppState>) -> Router {
     Router::new()
         .route("/sessions", get(list_sessions))
+        .route("/sessions/search", get(search_sessions))
         .route("/sessions/{session_id}", get(get_session))
         .route("/sessions/{session_id}", delete(delete_session))
         .route("/sessions/{session_id}/export", get(export_session))
-        .route("/sessions/import", post(import_session))
+        .route(
+            "/sessions/import",
+            post(import_session).layer(DefaultBodyLimit::max(25 * 1024 * 1024)),
+        )
         .route("/sessions/insights", get(get_session_insights))
         .route("/sessions/{session_id}/name", put(update_session_name))
         .route(
             "/sessions/{session_id}/user_recipe_values",
             put(update_session_user_recipe_values),
         )
-        .route("/sessions/{session_id}/edit_message", post(edit_message))
+        .route("/sessions/{session_id}/fork", post(fork_session))
         .route(
             "/sessions/{session_id}/extensions",
             get(get_session_extensions),
         )
         .with_state(state)
+}
+#[derive(Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct SearchSessionsQuery {
+    /// Search query string (keywords separated by spaces)
+    query: String,
+    /// Maximum number of results to return (default: 10, max: 50)
+    #[serde(default = "default_limit")]
+    limit: usize,
+    /// Filter results to sessions after this date (ISO 8601 format)
+    after_date: Option<String>,
+    /// Filter results to sessions before this date (ISO 8601 format)
+    before_date: Option<String>,
+}
+
+fn default_limit() -> usize {
+    10
+}
+
+#[utoipa::path(
+    get,
+    path = "/sessions/search",
+    params(
+        ("query" = String, Query, description = "Search query string"),
+        ("limit" = Option<usize>, Query, description = "Maximum results (default: 10, max: 50)"),
+        ("after_date" = Option<String>, Query, description = "Filter after date (ISO 8601)"),
+        ("before_date" = Option<String>, Query, description = "Filter before date (ISO 8601)")
+    ),
+    responses(
+        (status = 200, description = "Matching sessions", body = Vec<Session>),
+        (status = 400, description = "Bad request - Invalid query"),
+        (status = 401, description = "Unauthorized"),
+        (status = 500, description = "Internal server error")
+    ),
+    security(
+        ("api_key" = [])
+    ),
+    tag = "Session Management"
+)]
+async fn search_sessions(
+    State(state): State<Arc<AppState>>,
+    axum::extract::Query(params): axum::extract::Query<SearchSessionsQuery>,
+) -> Result<Json<Vec<Session>>, StatusCode> {
+    let query = params.query.trim();
+    if query.is_empty() {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+
+    let limit = params.limit.min(50);
+
+    let after_date = params
+        .after_date
+        .and_then(|s| chrono::DateTime::parse_from_rfc3339(&s).ok())
+        .map(|dt| dt.with_timezone(&chrono::Utc));
+
+    let before_date = params
+        .before_date
+        .and_then(|s| chrono::DateTime::parse_from_rfc3339(&s).ok())
+        .map(|dt| dt.with_timezone(&chrono::Utc));
+
+    let search_results = state
+        .session_manager()
+        .search_chat_history(query, Some(limit), after_date, before_date, None)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+
+    // Get full Session objects for matching session IDs
+    let session_ids: Vec<String> = search_results
+        .results
+        .into_iter()
+        .map(|r| r.session_id)
+        .collect();
+
+    let all_sessions = state
+        .session_manager()
+        .list_sessions()
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+
+    let matching_sessions: Vec<Session> = all_sessions
+        .into_iter()
+        .filter(|s| session_ids.contains(&s.id))
+        .collect();
+
+    Ok(Json(matching_sessions))
 }

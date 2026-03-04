@@ -3,7 +3,6 @@ use goose::model::ModelConfig;
 use goose::providers::api_client::{ApiClient, AuthMethod};
 use goose::providers::base::Provider;
 use goose::providers::openai::OpenAiProvider;
-use goose::session_context;
 use goose::session_context::SESSION_ID_HEADER;
 use serde_json::json;
 use std::sync::Arc;
@@ -55,24 +54,33 @@ async fn setup_mock_server() -> (MockServer, HeaderCapture, Box<dyn Provider>) {
         .and(path("/v1/chat/completions"))
         .respond_with(move |req: &Request| {
             capture_clone.capture_session_header(req);
-            ResponseTemplate::new(200).set_body_json(json!({
-                "choices": [{
-                    "finish_reason": "stop",
-                    "index": 0,
-                    "message": {
-                        "content": "Hi there! How can I help you today?",
-                        "role": "assistant"
+            // Return SSE streaming format
+            let sse_response = format!(
+                "data: {}\n\ndata: {}\n\ndata: [DONE]\n\n",
+                json!({
+                    "choices": [{
+                        "delta": {
+                            "content": "Hi there! How can I help you today?",
+                            "role": "assistant"
+                        },
+                        "index": 0
+                    }],
+                    "created": 1755133833,
+                    "id": "chatcmpl-test",
+                    "model": "gpt-5-nano"
+                }),
+                json!({
+                    "choices": [],
+                    "usage": {
+                        "completion_tokens": 10,
+                        "prompt_tokens": 8,
+                        "total_tokens": 18
                     }
-                }],
-                "created": 1755133833,
-                "id": "chatcmpl-test",
-                "model": "gpt-5-nano",
-                "usage": {
-                    "completion_tokens": 10,
-                    "prompt_tokens": 8,
-                    "total_tokens": 18
-                }
-            }))
+                })
+            );
+            ResponseTemplate::new(200)
+                .set_body_string(sse_response)
+                .insert_header("content-type", "text/event-stream")
         })
         .mount(&mock_server)
         .await;
@@ -81,30 +89,26 @@ async fn setup_mock_server() -> (MockServer, HeaderCapture, Box<dyn Provider>) {
     (mock_server, capture, provider)
 }
 
-async fn make_request(provider: &dyn Provider, session_id: Option<&str>) {
+async fn make_request(provider: &dyn Provider, session_id: &str) {
     let message = Message::user().with_text("test message");
-    let request_fn = async {
-        provider
-            .complete("You are a helpful assistant.", &[message], &[])
-            .await
-            .unwrap()
-    };
-
-    match session_id {
-        Some(id) => {
-            session_context::with_session_id(Some(id.to_string()), request_fn).await;
-        }
-        None => {
-            request_fn.await;
-        }
-    }
+    let model_config = provider.get_model_config();
+    let _ = provider
+        .complete(
+            &model_config,
+            session_id,
+            "You are a helpful assistant.",
+            &[message],
+            &[],
+        )
+        .await
+        .unwrap();
 }
 
 #[tokio::test]
 async fn test_session_id_propagation_to_llm() {
     let (_, capture, provider) = setup_mock_server().await;
 
-    make_request(provider.as_ref(), Some("integration-test-session-123")).await;
+    make_request(provider.as_ref(), "integration-test-session-123").await;
 
     assert_eq!(
         capture.get_captured(),
@@ -113,26 +117,29 @@ async fn test_session_id_propagation_to_llm() {
 }
 
 #[tokio::test]
-async fn test_no_session_id_when_absent() {
+async fn test_session_id_always_present() {
     let (_, capture, provider) = setup_mock_server().await;
 
-    make_request(provider.as_ref(), None).await;
+    make_request(provider.as_ref(), "test-session-id").await;
 
-    assert_eq!(capture.get_captured(), vec![None]);
+    assert_eq!(
+        capture.get_captured(),
+        vec![Some("test-session-id".to_string())]
+    );
 }
 
 #[tokio::test]
 async fn test_session_id_matches_across_calls() {
     let (_, capture, provider) = setup_mock_server().await;
 
-    let test_session_id = "consistent-session-456";
-    make_request(provider.as_ref(), Some(test_session_id)).await;
-    make_request(provider.as_ref(), Some(test_session_id)).await;
-    make_request(provider.as_ref(), Some(test_session_id)).await;
+    let session_id = "consistent-session-456";
+    make_request(provider.as_ref(), session_id).await;
+    make_request(provider.as_ref(), session_id).await;
+    make_request(provider.as_ref(), session_id).await;
 
     assert_eq!(
         capture.get_captured(),
-        vec![Some(test_session_id.to_string()); 3]
+        vec![Some(session_id.to_string()); 3]
     );
 }
 
@@ -142,8 +149,8 @@ async fn test_different_sessions_have_different_ids() {
 
     let session_id_1 = "session-one";
     let session_id_2 = "session-two";
-    make_request(provider.as_ref(), Some(session_id_1)).await;
-    make_request(provider.as_ref(), Some(session_id_2)).await;
+    make_request(provider.as_ref(), session_id_1).await;
+    make_request(provider.as_ref(), session_id_2).await;
 
     assert_eq!(
         capture.get_captured(),

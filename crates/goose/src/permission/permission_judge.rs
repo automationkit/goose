@@ -1,4 +1,4 @@
-use crate::agents::extension_manager_extension::MANAGE_EXTENSIONS_TOOL_NAME_COMPLETE;
+use crate::agents::platform_extensions::MANAGE_EXTENSIONS_TOOL_NAME_COMPLETE;
 use crate::config::permission::PermissionLevel;
 use crate::config::PermissionManager;
 use crate::conversation::message::{Message, MessageContent, ToolRequest};
@@ -131,6 +131,7 @@ fn extract_read_only_tools(response: &Message) -> Option<Vec<String>> {
 /// Executes the read-only tools detection and returns the list of tools with read-only operations.
 pub async fn detect_read_only_tools(
     provider: Arc<dyn Provider>,
+    session_id: &str,
     tool_requests: Vec<&ToolRequest>,
 ) -> Vec<String> {
     if tool_requests.is_empty() {
@@ -143,8 +144,11 @@ pub async fn detect_read_only_tools(
     let system_prompt = render_template("permission_judge.md", &context)
         .unwrap_or_else(|_| "You are a good analyst and can detect operations whether they have read-only operations.".to_string());
 
+    let model_config = provider.get_model_config();
     let res = provider
         .complete(
+            &model_config,
+            session_id,
             &system_prompt,
             check_messages.messages(),
             std::slice::from_ref(&tool),
@@ -168,6 +172,7 @@ pub struct PermissionCheckResult {
 }
 
 pub async fn check_tool_permissions(
+    session_id: &str,
     candidate_requests: &[ToolRequest],
     mode: &str,
     tools_with_readonly_annotation: HashSet<String>,
@@ -238,7 +243,8 @@ pub async fn check_tool_permissions(
     // 3. LLM detect
     if !llm_detect_candidates.is_empty() && mode == "smart_approve" {
         let detected_readonly_tools =
-            detect_read_only_tools(provider, llm_detect_candidates.iter().collect()).await;
+            detect_read_only_tools(provider, session_id, llm_detect_candidates.iter().collect())
+                .await;
         for request in llm_detect_candidates {
             if let Ok(tool_call) = request.tool_call.clone() {
                 if detected_readonly_tools.contains(&tool_call.name.to_string()) {

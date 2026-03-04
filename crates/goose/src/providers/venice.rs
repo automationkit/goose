@@ -5,15 +5,18 @@ use serde::Serialize;
 use serde_json::{json, Value};
 
 use super::api_client::{ApiClient, AuthMethod};
-use super::base::{ConfigKey, Provider, ProviderMetadata, ProviderUsage, Usage};
+use super::base::{
+    ConfigKey, MessageStream, Provider, ProviderDef, ProviderMetadata, ProviderUsage, Usage,
+};
 use super::errors::ProviderError;
+use super::openai_compatible::map_http_error_to_provider_error;
 use super::retry::ProviderRetry;
-use super::utils::map_http_error_to_provider_error;
 use crate::conversation::message::{Message, MessageContent};
 
 use crate::mcp_utils::ToolResult;
 use crate::model::ModelConfig;
-use rmcp::model::{object, CallToolRequestParam, Role, Tool};
+use futures::future::BoxFuture;
+use rmcp::model::{object, CallToolRequestParams, Role, Tool};
 
 // ---------- Capability Flags ----------
 #[derive(Debug)]
@@ -58,6 +61,7 @@ fn strip_flags(model: &str) -> &str {
 }
 // ---------- END Helpers ----------
 
+const VENICE_PROVIDER_NAME: &str = "venice";
 pub const VENICE_DOC_URL: &str = "https://docs.venice.ai/";
 pub const VENICE_DEFAULT_MODEL: &str = "llama-3.3-70b";
 pub const VENICE_DEFAULT_HOST: &str = "https://api.venice.ai";
@@ -83,7 +87,7 @@ pub struct VeniceProvider {
 }
 
 impl VeniceProvider {
-    pub async fn from_env(mut model: ModelConfig) -> Result<Self> {
+    pub async fn from_env(model: ModelConfig) -> Result<Self> {
         let config = crate::config::Config::global();
         let api_key: String = config.get_secret("VENICE_API_KEY")?;
         let host: String = config
@@ -96,9 +100,6 @@ impl VeniceProvider {
             .get_param("VENICE_MODELS_PATH")
             .unwrap_or_else(|_| VENICE_DEFAULT_MODELS_PATH.to_string());
 
-        // Ensure we only keep the bare model id internally
-        model.model_name = strip_flags(&model.model_name).to_string();
-
         let auth = AuthMethod::BearerToken(api_key);
         let api_client = ApiClient::new(host, auth)?;
 
@@ -107,14 +108,22 @@ impl VeniceProvider {
             base_path,
             models_path,
             model,
-            name: Self::metadata().name,
+            name: VENICE_PROVIDER_NAME.to_string(),
         };
 
         Ok(instance)
     }
 
-    async fn post(&self, path: &str, payload: &Value) -> Result<Value, ProviderError> {
-        let response = self.api_client.response_post(path, payload).await?;
+    async fn post(
+        &self,
+        session_id: Option<&str>,
+        path: &str,
+        payload: &Value,
+    ) -> Result<Value, ProviderError> {
+        let response = self
+            .api_client
+            .response_post(session_id, path, payload)
+            .await?;
 
         let status = response.status();
         tracing::debug!("Venice response status: {}", status);
@@ -184,35 +193,48 @@ impl VeniceProvider {
     }
 }
 
-#[async_trait]
-impl Provider for VeniceProvider {
+impl ProviderDef for VeniceProvider {
+    type Provider = Self;
+
     fn metadata() -> ProviderMetadata {
         ProviderMetadata::new(
-            "venice",
+            VENICE_PROVIDER_NAME,
             "Venice.ai",
             "Venice.ai models (Llama, DeepSeek, Mistral) with function calling",
             VENICE_DEFAULT_MODEL,
             FALLBACK_MODELS.to_vec(),
             VENICE_DOC_URL,
             vec![
-                ConfigKey::new("VENICE_API_KEY", true, true, None),
-                ConfigKey::new("VENICE_HOST", true, false, Some(VENICE_DEFAULT_HOST)),
+                ConfigKey::new("VENICE_API_KEY", true, true, None, true),
+                ConfigKey::new("VENICE_HOST", true, false, Some(VENICE_DEFAULT_HOST), false),
                 ConfigKey::new(
                     "VENICE_BASE_PATH",
                     true,
                     false,
                     Some(VENICE_DEFAULT_BASE_PATH),
+                    false,
                 ),
                 ConfigKey::new(
                     "VENICE_MODELS_PATH",
                     true,
                     false,
                     Some(VENICE_DEFAULT_MODELS_PATH),
+                    false,
                 ),
             ],
         )
     }
 
+    fn from_env(
+        model: ModelConfig,
+        _extensions: Vec<crate::config::ExtensionConfig>,
+    ) -> BoxFuture<'static, Result<Self::Provider>> {
+        Box::pin(Self::from_env(model))
+    }
+}
+
+#[async_trait]
+impl Provider for VeniceProvider {
     fn get_name(&self) -> &str {
         &self.name
     }
@@ -221,8 +243,12 @@ impl Provider for VeniceProvider {
         self.model.clone()
     }
 
-    async fn fetch_supported_models(&self) -> Result<Option<Vec<String>>, ProviderError> {
-        let response = self.api_client.response_get(&self.models_path).await?;
+    async fn fetch_supported_models(&self) -> Result<Vec<String>, ProviderError> {
+        let response = self
+            .api_client
+            .request(None, &self.models_path)
+            .response_get()
+            .await?;
         let json: serde_json::Value = response.json().await?;
 
         let mut models = json["data"]
@@ -242,20 +268,26 @@ impl Provider for VeniceProvider {
             })
             .collect::<Vec<String>>();
         models.sort();
-        Ok(Some(models))
+        Ok(models)
     }
 
     #[tracing::instrument(
         skip(self, model_config, system, messages, tools),
         fields(model_config, input, output, input_tokens, output_tokens, total_tokens)
     )]
-    async fn complete_with_model(
+    async fn stream(
         &self,
         model_config: &ModelConfig,
+        session_id: &str,
         system: &str,
         messages: &[Message],
         tools: &[Tool],
-    ) -> Result<(Message, ProviderUsage), ProviderError> {
+    ) -> Result<MessageStream, ProviderError> {
+        let session_id = if session_id.is_empty() {
+            None
+        } else {
+            Some(session_id)
+        };
         // Create properly formatted messages for Venice API
         let mut formatted_messages = Vec::new();
 
@@ -431,7 +463,7 @@ impl Provider for VeniceProvider {
 
         // Send request with retry
         let response = self
-            .with_retry(|| self.post(&self.base_path, &payload))
+            .with_retry(|| self.post(session_id, &self.base_path, &payload))
             .await?;
 
         // Parse the response - response is already a Value from our post method
@@ -460,7 +492,8 @@ impl Provider for VeniceProvider {
                         function["arguments"].clone()
                     };
 
-                    let tool_call = CallToolRequestParam {
+                    let tool_call = CallToolRequestParams {
+                        meta: None,
                         task: None,
                         name: name.into(),
                         arguments: Some(object(arguments)),
@@ -478,12 +511,13 @@ impl Provider for VeniceProvider {
                     message = message.with_content(item);
                 }
 
-                return Ok((
+                let provider_usage = ProviderUsage::new(
+                    strip_flags(&model_config.model_name).to_string(),
+                    Usage::default(),
+                );
+                return Ok(super::base::stream_from_single_message(
                     message,
-                    ProviderUsage::new(
-                        strip_flags(&model_config.model_name).to_string(),
-                        Usage::default(),
-                    ),
+                    provider_usage,
                 ));
             }
         }
@@ -510,9 +544,12 @@ impl Provider for VeniceProvider {
             usage_data["total_tokens"].as_i64().map(|v| v as i32),
         );
 
-        Ok((
-            Message::new(Role::Assistant, Utc::now().timestamp(), content),
-            ProviderUsage::new(strip_flags(&self.model.model_name).to_string(), usage),
+        let message = Message::new(Role::Assistant, Utc::now().timestamp(), content);
+        let provider_usage =
+            ProviderUsage::new(strip_flags(&self.model.model_name).to_string(), usage);
+        Ok(super::base::stream_from_single_message(
+            message,
+            provider_usage,
         ))
     }
 }

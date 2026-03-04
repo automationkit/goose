@@ -24,20 +24,28 @@ static TEMPLATE_REGISTRY: &[(&str, &str)] = &[
         "Prompt for generating recipe files from conversations",
     ),
     (
+        "apps_create.md",
+        "Prompt for generating new Goose apps based on the user instructions",
+    ),
+    (
+        "apps_iterate.md",
+        "Prompt for updating existing Goose apps based on feedback",
+    ),
+    (
         "permission_judge.md",
         "Prompt for analyzing tool operations for read-only detection",
     ),
     (
-        "desktop_prompt.md",
-        "Additional context provided when using the desktop application",
-    ),
-    (
-        "desktop_recipe_instruction.md",
-        "Prompt template for recipe instructions in desktop mode",
-    ),
-    (
         "plan.md",
         "Prompt used when goose creates step-by-step plans. CLI only",
+    ),
+    (
+        "tiny_model_system.md",
+        "System prompt for tiny local models using shell command emulation",
+    ),
+    (
+        "session_name.md",
+        "System prompt for generating short session names from conversation history",
     ),
 ];
 

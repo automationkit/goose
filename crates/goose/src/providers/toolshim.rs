@@ -39,7 +39,7 @@ use crate::model::ModelConfig;
 use crate::providers::formats::openai::create_request;
 use anyhow::Result;
 use reqwest::Client;
-use rmcp::model::{object, CallToolRequestParam, RawContent, Tool};
+use rmcp::model::{object, CallToolRequestParams, RawContent, Tool};
 use serde_json::{json, Value};
 use std::ops::Deref;
 use std::time::Duration;
@@ -59,7 +59,7 @@ pub trait ToolInterpreter {
         &self,
         content: &str,
         tools: &[Tool],
-    ) -> Result<Vec<CallToolRequestParam>, ProviderError>;
+    ) -> Result<Vec<CallToolRequestParams>, ProviderError>;
 }
 
 /// Ollama-specific implementation of the ToolInterpreter trait
@@ -113,7 +113,7 @@ impl OllamaInterpreter {
         Ok(base_url.to_string())
     }
 
-    fn tool_structured_ouput_format_schema() -> Value {
+    fn tool_structured_output_format_schema() -> Value {
         json!({
             "type": "object",
             "properties": {
@@ -154,7 +154,8 @@ impl OllamaInterpreter {
         messages.push(user_message);
 
         let model_config = ModelConfig::new(model)
-            .map_err(|e| ProviderError::RequestFailed(format!("Model config error: {e}")))?;
+            .map_err(|e| ProviderError::RequestFailed(format!("Model config error: {e}")))?
+            .with_canonical_limits("ollama");
 
         let mut payload = create_request(
             &model_config,
@@ -200,7 +201,7 @@ impl OllamaInterpreter {
 
     fn process_interpreter_response(
         response: &Value,
-    ) -> Result<Vec<CallToolRequestParam>, ProviderError> {
+    ) -> Result<Vec<CallToolRequestParams>, ProviderError> {
         let mut tool_calls = Vec::new();
         tracing::info!(
             "Tool interpreter response is {}",
@@ -225,7 +226,8 @@ impl OllamaInterpreter {
                                 let arguments = item["arguments"].clone();
 
                                 // Add the tool call to our result vector
-                                tool_calls.push(CallToolRequestParam {
+                                tool_calls.push(CallToolRequestParams {
+                                    meta: None,
                                     task: None,
                                     name: name.into(),
                                     arguments: Some(object(arguments)),
@@ -247,7 +249,7 @@ impl ToolInterpreter for OllamaInterpreter {
         &self,
         last_assistant_msg: &str,
         tools: &[Tool],
-    ) -> Result<Vec<CallToolRequestParam>, ProviderError> {
+    ) -> Result<Vec<CallToolRequestParams>, ProviderError> {
         if tools.is_empty() {
             return Ok(vec![]);
         }
@@ -281,7 +283,7 @@ Otherwise, if no JSON tool requests are provided, use the no-op tool:
         let format_instruction = format!("{}\nRequest: {}\n\n", system_prompt, last_assistant_msg);
 
         // Define the JSON schema for tool call format
-        let format_schema = OllamaInterpreter::tool_structured_ouput_format_schema();
+        let format_schema = OllamaInterpreter::tool_structured_output_format_schema();
 
         // Determine which model to use for interpretation (from env var or default)
         let interpreter_model = std::env::var("GOOSE_TOOLSHIM_OLLAMA_MODEL")
